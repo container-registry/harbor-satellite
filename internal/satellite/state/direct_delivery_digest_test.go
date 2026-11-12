@@ -46,7 +46,8 @@ func TestReproduce580MovedTag(t *testing.T) {
 	dir := t.TempDir()
 	entity := Entity{Repository: "library", Name: "example", Tag: "latest", Digest: wanted.String()}
 	deliverer := NewDirectDeliverer(dir, "", "", host, true)
-	require.NoError(t, deliverer.Deliver(testContext(), []Entity{entity}))
+	_, err = deliverer.Deliver(testContext(), []Entity{entity})
+	require.NoError(t, err)
 
 	delivered, err := tarball.ImageFromPath(filepath.Join(dir, tarballFilename(entity)), &tag)
 	require.NoError(t, err)
@@ -84,7 +85,7 @@ func TestDirectDelivery580Cases(t *testing.T) {
 		dir := t.TempDir()
 		entity := Entity{Repository: "library", Name: "example", Tag: "latest"}
 		d := NewDirectDeliverer(dir, "", "", host, true)
-		if err := d.Deliver(testContext(), []Entity{entity}); err != nil {
+		if _, err := d.Deliver(testContext(), []Entity{entity}); err != nil {
 			t.Fatal(err)
 		}
 		got, err := tarball.ImageFromPath(filepath.Join(dir, tarballFilename(entity)), &tag)
@@ -109,7 +110,7 @@ func TestDirectDelivery580Cases(t *testing.T) {
 			t.Fatal(err)
 		}
 		d := NewDirectDeliverer(dir, "", "", host, true)
-		if err := d.Deliver(testContext(), []Entity{bad, good}); err != nil {
+		if _, err := d.Deliver(testContext(), []Entity{bad, good}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Stat(filepath.Join(dir, tarballFilename(bad))); !os.IsNotExist(err) {
@@ -138,7 +139,7 @@ func TestDirectDelivery580Cases(t *testing.T) {
 		dir := t.TempDir()
 		entity := Entity{Repository: "library", Name: "example", Tag: "latest", Digest: digest.String()}
 		d := NewDirectDeliverer(dir, "", "", host, true)
-		if err := d.Deliver(testContext(), []Entity{entity}); err != nil {
+		if _, err := d.Deliver(testContext(), []Entity{entity}); err != nil {
 			t.Fatal(err)
 		}
 		got, err := tarball.ImageFromPath(filepath.Join(dir, tarballFilename(entity)), &tag)
@@ -166,7 +167,7 @@ func TestDirectDelivery580Cases(t *testing.T) {
 		if err := d.saveDigestMap(map[string]string{tarballFilename(entity): digest.String()}); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.Deliver(testContext(), []Entity{entity}); err != nil {
+		if _, err := d.Deliver(testContext(), []Entity{entity}); err != nil {
 			t.Fatal(err)
 		}
 		got, err := tarball.ImageFromPath(path, &tag)
