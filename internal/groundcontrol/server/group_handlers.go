@@ -1,20 +1,47 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net/http"
 
-	"github.com/container-registry/harbor-satellite/internal/env"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/database"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/harbor"
-	"github.com/container-registry/harbor-satellite/internal/groundcontrol/models"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/utils"
-	"github.com/gorilla/mux"
+	"github.com/container-registry/harbor-satellite/internal/shared/env"
 )
 
-func (s *Server) groupsSyncHandler(w http.ResponseWriter, r *http.Request) {
-	var req models.StateArtifact
+// groupSyncHarbor is the Harbor side of SyncGroup. Tests replace it so group
+// sync can be checked without a Harbor.
+type groupSyncHarbor interface {
+	ProjectExists(ctx context.Context, name string) (bool, error)
+	CreateSatelliteProject(ctx context.Context) (bool, error)
+	CreateStateArtifact(ctx context.Context, req GroupSyncRequest) error
+	UpdateRobotProjects(ctx context.Context, projects []string, robotID string) error
+}
+
+type harborGroupSync struct{}
+
+func (harborGroupSync) ProjectExists(ctx context.Context, name string) (bool, error) {
+	return harbor.GetProject(ctx, name)
+}
+
+func (harborGroupSync) CreateSatelliteProject(ctx context.Context) (bool, error) {
+	return harbor.CreateSatelliteProject(ctx)
+}
+
+func (harborGroupSync) CreateStateArtifact(ctx context.Context, req GroupSyncRequest) error {
+	return createStateArtifact(ctx, req)
+}
+
+func (harborGroupSync) UpdateRobotProjects(ctx context.Context, projects []string, robotID string) error {
+	_, err := utils.UpdateRobotProjects(ctx, projects, robotID)
+	return err
+}
+
+func (s *Server) SyncGroup(w http.ResponseWriter, r *http.Request) {
+	var req GroupSyncRequest
 
 	if err := DecodeRequestBody(r, &req); err != nil {
 		log.Println("Error decoding request body:", err)
@@ -34,19 +61,18 @@ func (s *Server) groupsSyncHandler(w http.ResponseWriter, r *http.Request) {
 		if !committed {
 			if err := tx.Rollback(); err != nil {
 				log.Printf("Error: Failed to rollback transaction for failed process: %v", err)
-				err := &AppError{
-					Message: "Error: Failed to rollback transaction",
-					Code:    http.StatusInternalServerError,
-				}
-				HandleAppError(w, err)
-				return
 			}
 		}
 	}()
 
+	if err := lockGroupMembership(r.Context(), tx); err != nil {
+		HandleAppError(w, err)
+		return
+	}
+
 	q := s.dbQueries.WithTx(tx)
 
-	projects := utils.GetProjectNames(&req.Artifacts)
+	projects := getProjectNames(req.Artifacts)
 	params := database.CreateGroupParams{
 		GroupName:   req.Group,
 		RegistryUrl: env.GC.Harbor.URL,
@@ -66,23 +92,7 @@ func (s *Server) groupsSyncHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, satellite := range satellites {
-		robotAcc, err := q.GetRobotAccBySatelliteID(r.Context(), satellite.SatelliteID)
-		if err != nil {
-			log.Println("Error getting robot account by satellite ID:", err)
-			HandleAppError(w, err)
-			return
-		}
-
-		_, err = utils.UpdateRobotProjects(r.Context(), projects, robotAcc.RobotID)
-		if err != nil {
-			log.Println("Error updating robot projects:", err)
-			HandleAppError(w, err)
-			return
-		}
-	}
-
-	satExist, err := harbor.GetProject(r.Context(), "satellite")
+	satExist, err := s.groupSync.ProjectExists(r.Context(), "satellite")
 	if err != nil {
 		log.Println("Error checking satellite project existence:", err)
 		err := &AppError{
@@ -94,7 +104,7 @@ func (s *Server) groupsSyncHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !satExist {
-		_, err := harbor.CreateSatelliteProject(r.Context())
+		_, err := s.groupSync.CreateSatelliteProject(r.Context())
 		if err != nil {
 			log.Println("Error creating satellite project:", err)
 			err := &AppError{
@@ -106,9 +116,16 @@ func (s *Server) groupsSyncHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	err = utils.CreateStateArtifact(r.Context(), &req)
+	err = s.groupSync.CreateStateArtifact(r.Context(), req)
 	if err != nil {
 		log.Println("Error creating state artifact:", err)
+		HandleAppError(w, err)
+		return
+	}
+
+	// Harbor keeps robot edits if this transaction rolls back, so update
+	// them only after the state artifact push has succeeded.
+	if err := syncGroupRobots(r.Context(), q, s.groupSync, satellites); err != nil {
 		HandleAppError(w, err)
 		return
 	}
@@ -126,10 +143,58 @@ func (s *Server) groupsSyncHandler(w http.ResponseWriter, r *http.Request) {
 	WriteJSONResponse(w, http.StatusOK, result)
 }
 
-func (s *Server) getGroupHandler(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	group := vars["group"]
+// syncGroupRobots sets each member robot to the projects of every group that
+// satellite still belongs to. q must be the sync transaction, so it sees the
+// group row this request just wrote.
+func syncGroupRobots(ctx context.Context, q *database.Queries, hb groupSyncHarbor, satellites []database.SatelliteGroup) error {
+	for _, satellite := range satellites {
+		robotAcc, err := q.GetRobotAccBySatelliteID(ctx, satellite.SatelliteID)
+		if err != nil {
+			log.Println("Error getting robot account by satellite ID:", err)
+			return err
+		}
 
+		projects, err := projectsForSatellite(ctx, q, satellite.SatelliteID)
+		if err != nil {
+			log.Println("Error listing projects for satellite:", err)
+			return err
+		}
+
+		if err := hb.UpdateRobotProjects(ctx, projects, robotAcc.RobotID); err != nil {
+			log.Println("Error updating robot projects:", err)
+			return err
+		}
+	}
+	return nil
+}
+
+// projectsForSatellite returns the Harbor projects granted by the satellite's
+// groups. A project listed by more than one group is returned once.
+func projectsForSatellite(ctx context.Context, q *database.Queries, satelliteID int32) ([]string, error) {
+	groups, err := q.SatelliteGroupList(ctx, satelliteID)
+	if err != nil {
+		return nil, err
+	}
+
+	seen := make(map[string]struct{})
+	var projects []string
+	for _, membership := range groups {
+		group, err := q.GetGroupByID(ctx, membership.GroupID)
+		if err != nil {
+			return nil, err
+		}
+		for _, project := range group.Projects {
+			if _, ok := seen[project]; ok {
+				continue
+			}
+			seen[project] = struct{}{}
+			projects = append(projects, project)
+		}
+	}
+	return projects, nil
+}
+
+func (s *Server) GetGroup(w http.ResponseWriter, r *http.Request, group string) {
 	result, err := s.dbQueries.GetGroupByName(r.Context(), group)
 	if err != nil {
 		log.Printf("Could not get group: %v", err)
@@ -140,10 +205,7 @@ func (s *Server) getGroupHandler(w http.ResponseWriter, r *http.Request) {
 	WriteJSONResponse(w, http.StatusOK, result)
 }
 
-func (s *Server) deleteGroupHandler(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	groupName := vars["group"]
-
+func (s *Server) DeleteGroup(w http.ResponseWriter, r *http.Request, groupName string) {
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
 		log.Printf("Error starting transaction: %v", err)
@@ -171,6 +233,11 @@ func (s *Server) deleteGroupHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}()
+
+	if err := lockGroupMembership(r.Context(), tx); err != nil {
+		HandleAppError(w, err)
+		return
+	}
 
 	group, err := q.GetGroupByName(r.Context(), groupName)
 	if err != nil {
@@ -282,7 +349,7 @@ func (s *Server) deleteGroupHandler(w http.ResponseWriter, r *http.Request) {
 		}
 
 		// Update state artifact
-		err = utils.CreateOrUpdateSatStateArtifact(r.Context(), sat.Name, groupStates, configObject.ConfigName)
+		err = createOrUpdateSatStateArtifact(r.Context(), sat.Name, groupStates, configObject.ConfigName)
 		if err != nil {
 			log.Println(err)
 			err := &AppError{
@@ -329,7 +396,7 @@ func (s *Server) deleteGroupHandler(w http.ResponseWriter, r *http.Request) {
 	WriteJSONResponse(w, http.StatusOK, map[string]string{})
 }
 
-func (s *Server) listGroupHandler(w http.ResponseWriter, r *http.Request) {
+func (s *Server) ListGroups(w http.ResponseWriter, r *http.Request) {
 	result, err := s.dbQueries.ListGroups(r.Context())
 	if err != nil {
 		log.Printf("Could not list groups: %v", err)
@@ -340,11 +407,8 @@ func (s *Server) listGroupHandler(w http.ResponseWriter, r *http.Request) {
 	WriteJSONResponse(w, http.StatusOK, result)
 }
 
-// groupSatelliteHandler lists all satellites attached to a specific group
-func (s *Server) groupSatelliteHandler(w http.ResponseWriter, r *http.Request) {
-	vars := mux.Vars(r)
-	groupName := vars["group"]
-
+// ListGroupSatellites lists all satellites attached to a specific group
+func (s *Server) ListGroupSatellites(w http.ResponseWriter, r *http.Request, groupName string) {
 	q := s.dbQueries
 
 	// Get the group by name

@@ -10,37 +10,18 @@ import (
 
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/auth"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/database"
-	auditlog "github.com/container-registry/harbor-satellite/internal/groundcontrol/logger"
+	"github.com/container-registry/harbor-satellite/internal/groundcontrol/spiffe"
+	auditlog "github.com/container-registry/harbor-satellite/internal/shared/logger"
 )
 
 const maxFailedAttempts = 5
 
-// swagger:strfmt password
-type swaggerPassword string
-
-// swagger:strfmt date-time
-type swaggerDateTime string
-
-// LoginRequest contains user credentials for session creation.
-//
-// swagger:model LoginRequest
-type loginRequest struct {
-	// required: true
-	Username string `json:"username"`
-	// required: true
-	Password swaggerPassword `json:"password"`
+type refreshCredentialResponse struct {
+	Secret string `json:"secret"`
 }
 
-// LoginResponse contains a bearer token and its expiration timestamp.
-//
-// swagger:model LoginResponse
-type loginResponse struct {
-	Token     string          `json:"token"`
-	ExpiresAt swaggerDateTime `json:"expires_at"`
-}
-
-func (s *Server) loginHandler(w http.ResponseWriter, r *http.Request) {
-	var req loginRequest
+func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
+	var req LoginRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		WriteJSONError(w, "Invalid request body", http.StatusBadRequest)
 		return
@@ -96,7 +77,7 @@ func (s *Server) loginHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify password
-	valid := auth.VerifyPassword(string(req.Password), user.PasswordHash)
+	valid := auth.VerifyPassword(req.Password, user.PasswordHash)
 	if !valid {
 		s.recordFailedAttempt(r, req.Username)
 		s.auditEvent(r, auditlog.AuditEvent{
@@ -139,13 +120,13 @@ func (s *Server) loginHandler(w http.ResponseWriter, r *http.Request) {
 		ActorType:    auditlog.ActorUser,
 	})
 
-	WriteJSONResponse(w, http.StatusOK, loginResponse{
+	WriteJSONResponse(w, http.StatusOK, LoginResponse{
 		Token:     token,
-		ExpiresAt: swaggerDateTime(expiresAt.Format(time.RFC3339)),
+		ExpiresAt: expiresAt,
 	})
 }
 
-func (s *Server) logoutHandler(w http.ResponseWriter, r *http.Request) {
+func (s *Server) Logout(w http.ResponseWriter, r *http.Request) {
 	token := extractToken(r)
 	if token == "" {
 		WriteJSONError(w, "Unauthorized", http.StatusUnauthorized)
@@ -158,6 +139,54 @@ func (s *Server) logoutHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) RefreshSatellite(w http.ResponseWriter, r *http.Request) {
+	// Check SPIFFE identity first for dual auth
+	var satelliteName string
+	if name, ok := spiffe.GetSatelliteName(r.Context()); ok {
+		satelliteName = name
+	} else {
+		HandleAppError(w, &AppError{
+			Message: "unknown satellite entity",
+			Code:    http.StatusForbidden,
+		})
+		return
+	}
+
+	sat, err := s.dbQueries.GetSatelliteByName(r.Context(), satelliteName)
+	if err != nil {
+		log.Printf("Unknown satellite: %s", satelliteName)
+		HandleAppError(w, &AppError{
+			Message: "unknown satellite entity",
+			Code:    http.StatusForbidden,
+		})
+		return
+	}
+
+	robotAcc, err := s.dbQueries.GetRobotAccBySatelliteID(r.Context(), sat.ID)
+	if err != nil {
+		log.Printf("Failed to find robot account for satellite : %s", satelliteName)
+		HandleAppError(w, &AppError{
+			Message: "Failed to find robot account",
+			Code:    http.StatusForbidden,
+		})
+		return
+	}
+
+	newSecret, err := refreshRobotSecret(r, s.dbQueries, robotAcc)
+	if err != nil {
+		log.Printf("Failed to refresh robot secret for satellite %s: %v", satelliteName, err)
+		HandleAppError(w, &AppError{
+			Message: "Error: failed to refresh robot secret",
+			Code:    http.StatusInternalServerError,
+		})
+		return
+	}
+
+	WriteJSONResponse(w, http.StatusOK, refreshCredentialResponse{
+		Secret: newSecret,
+	})
 }
 
 func (s *Server) recordFailedAttempt(r *http.Request, username string) {

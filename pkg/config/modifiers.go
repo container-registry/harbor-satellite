@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"fmt"
 	"net/url"
 )
@@ -88,12 +87,6 @@ func SetLocalRegistryCredentials(creds RegistryCredentials) func(*Config) {
 	}
 }
 
-func SetZotConfigRaw(raw json.RawMessage) func(*Config) {
-	return func(cfg *Config) {
-		cfg.ZotConfigRaw = raw
-	}
-}
-
 func SetSPIFFEConfig(spiffeCfg SPIFFEConfig) func(*Config) {
 	return func(cfg *Config) {
 		cfg.AppConfig.SPIFFE = spiffeCfg
@@ -115,6 +108,12 @@ func SetRegistryFallbackConfig(fb RegistryFallbackConfig) func(*Config) {
 func SetHarborRegistryURL(url string) func(*Config) {
 	return func(cfg *Config) {
 		cfg.AppConfig.HarborRegistryURL = url
+	}
+}
+
+func SetPeerDistributionConfig(peers PeerDistributionConfig) func(*Config) {
+	return func(cfg *Config) {
+		cfg.AppConfig.PeerDistribution = peers
 	}
 }
 

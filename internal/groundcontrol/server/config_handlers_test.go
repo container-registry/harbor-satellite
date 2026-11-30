@@ -27,7 +27,7 @@ func TestListConfigsHandler(t *testing.T) {
 
 		req := httptest.NewRequest(http.MethodGet, "/api/configs", nil)
 		rr := httptest.NewRecorder()
-		server.listConfigsHandler(rr, req)
+		server.ListConfigs(rr, req)
 
 		require.Equal(t, http.StatusOK, rr.Code)
 		require.Contains(t, rr.Body.String(), "test-config")
@@ -43,7 +43,7 @@ func TestListConfigsHandler(t *testing.T) {
 
 		req := httptest.NewRequest(http.MethodGet, "/api/configs", nil)
 		rr := httptest.NewRecorder()
-		server.listConfigsHandler(rr, req)
+		server.ListConfigs(rr, req)
 
 		require.Equal(t, http.StatusOK, rr.Code)
 		require.NoError(t, mock.ExpectationsWereMet())
@@ -56,7 +56,7 @@ func TestListConfigsHandler(t *testing.T) {
 
 		req := httptest.NewRequest(http.MethodGet, "/api/configs", nil)
 		rr := httptest.NewRecorder()
-		server.listConfigsHandler(rr, req)
+		server.ListConfigs(rr, req)
 
 		require.Equal(t, http.StatusInternalServerError, rr.Code)
 		require.NoError(t, mock.ExpectationsWereMet())
@@ -78,7 +78,7 @@ func TestGetConfigHandler(t *testing.T) {
 		req = mux.SetURLVars(req, map[string]string{"config": "test-config"})
 
 		rr := httptest.NewRecorder()
-		server.getConfigHandler(rr, req)
+		server.GetConfig(rr, req, mux.Vars(req)["config"])
 
 		require.Equal(t, http.StatusOK, rr.Code)
 		require.Contains(t, rr.Body.String(), "test-config")
@@ -96,7 +96,7 @@ func TestGetConfigHandler(t *testing.T) {
 		req = mux.SetURLVars(req, map[string]string{"config": "nonexistent"})
 
 		rr := httptest.NewRecorder()
-		server.getConfigHandler(rr, req)
+		server.GetConfig(rr, req, mux.Vars(req)["config"])
 
 		require.Equal(t, http.StatusNotFound, rr.Code)
 		require.NoError(t, mock.ExpectationsWereMet())
@@ -110,7 +110,7 @@ func TestCreateConfigHandler_InvalidBody(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 
 	rr := httptest.NewRecorder()
-	server.createConfigHandler(rr, req)
+	server.CreateConfig(rr, req)
 
 	require.Equal(t, http.StatusBadRequest, rr.Code)
 }
@@ -123,7 +123,7 @@ func TestCreateConfigHandler_EmptyName(t *testing.T) {
 	req.Header.Set("Content-Type", "application/json")
 
 	rr := httptest.NewRecorder()
-	server.createConfigHandler(rr, req)
+	server.CreateConfig(rr, req)
 
 	require.Equal(t, http.StatusBadRequest, rr.Code)
 }
@@ -139,7 +139,7 @@ func TestDeleteConfigHandler_NotFound(t *testing.T) {
 	req = mux.SetURLVars(req, map[string]string{"config": "nonexistent"})
 
 	rr := httptest.NewRecorder()
-	server.deleteConfigHandler(rr, req)
+	server.DeleteConfig(rr, req, mux.Vars(req)["config"])
 
 	require.Equal(t, http.StatusInternalServerError, rr.Code)
 	require.NoError(t, mock.ExpectationsWereMet())
@@ -163,8 +163,92 @@ func TestDeleteConfigHandler_ConfigInUse(t *testing.T) {
 	req = mux.SetURLVars(req, map[string]string{"config": "used-config"})
 
 	rr := httptest.NewRecorder()
-	server.deleteConfigHandler(rr, req)
+	server.DeleteConfig(rr, req, mux.Vars(req)["config"])
 
 	require.Equal(t, http.StatusBadRequest, rr.Code)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestConfigValueKeepsPeerDistribution(t *testing.T) {
+	const withPeers = `{
+		"app_config": {
+			"peer_distribution": {
+				"enabled": true,
+				"gc_peers": [{"id": "satellite-b", "url": "https://satellite-b.example:5000"}]
+			}
+		}
+	}`
+
+	var created ConfigValue
+	require.NoError(t, json.Unmarshal([]byte(withPeers), &created))
+	stored, err := json.Marshal(created)
+	require.NoError(t, err)
+	require.Contains(t, string(stored), `"gc_peers"`)
+	require.Contains(t, string(stored), "satellite-b")
+
+	const optOut = `{"app_config":{"peer_distribution":{"enabled":false}}}`
+	var disabled ConfigValue
+	require.NoError(t, json.Unmarshal([]byte(optOut), &disabled))
+	encoded, err := json.Marshal(disabled)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"peer_distribution"`)
+}
+
+func TestConfigMergePatchKeepsPeerDistribution(t *testing.T) {
+	const patchBody = `{"app_config":{"peer_distribution":{"enabled":true,"gc_peers":[{"id":"satellite-b","url":"https://satellite-b.example:5000"}]}}}`
+
+	var patch ConfigMergePatch
+	require.NoError(t, json.Unmarshal([]byte(patchBody), &patch))
+	encoded, err := json.Marshal(patch)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"gc_peers"`)
+	require.Contains(t, string(encoded), "satellite-b")
+}
+
+func TestConfigMergePatchPreservesExplicitNull(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{name: "omitted", input: `{}`},
+		{name: "explicit null", input: `{"app_config":null}`},
+		{name: "object", input: `{"app_config":{"log_level":"debug"}}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var patch ConfigMergePatch
+			require.NoError(t, json.Unmarshal([]byte(tt.input), &patch))
+
+			encoded, err := json.Marshal(patch)
+			require.NoError(t, err)
+			require.JSONEq(t, tt.input, string(encoded))
+		})
+	}
+}
+
+func TestUpdateConfigHandler_RollbackFailureDoesNotCorruptResponse(t *testing.T) {
+	server, mock := newMockServer(t)
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT .+ FROM configs WHERE config_name").
+		WithArgs("nonexistent").
+		WillReturnError(sql.ErrNoRows)
+	mock.ExpectRollback().
+		WillReturnError(sql.ErrTxDone)
+
+	body := []byte(`{"app_config":{}}`)
+	req := httptest.NewRequest(http.MethodPut, "/api/configs/nonexistent", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+
+	rr := httptest.NewRecorder()
+	server.UpdateConfig(rr, req, "nonexistent")
+
+	require.Equal(t, http.StatusNotFound, rr.Code)
+	var resp map[string]any
+	err := json.Unmarshal(rr.Body.Bytes(), &resp)
+	require.NoError(t, err, "Response body should be valid single JSON: %s", rr.Body.String())
+	require.Contains(t, rr.Body.String(), "config not found")
+	require.NotContains(t, rr.Body.String(), "Failed to rollback transaction")
 	require.NoError(t, mock.ExpectationsWereMet())
 }

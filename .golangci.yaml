@@ -241,10 +241,6 @@ linters:
           - wrapcheck
         path: _test\.go
     paths:
-      - ground-control$
-      - ground-control/
-      - parsec-client-go$
-      - parsec-client-go/
       - third_party$
       - builtin$
       - examples$
@@ -258,10 +254,6 @@ formatters:
   exclusions:
     generated: lax
     paths:
-      - ground-control$
-      - ground-control/
-      - parsec-client-go$
-      - parsec-client-go/
       - third_party$
       - builtin$
       - examples$
