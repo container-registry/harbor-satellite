@@ -605,6 +605,7 @@ func (s *Server) ListSatellites(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) SyncSatellite(w http.ResponseWriter, r *http.Request) {
+	reportedAt := time.Now().UTC()
 	resp := SatelliteSyncResponse{
 		Events: make([]string, 0),
 	}
@@ -709,7 +710,7 @@ func (s *Server) SyncSatellite(w http.ResponseWriter, r *http.Request) {
 		StorageUsedBytes:   toNullInt64(req.StorageUsedBytes),
 		LastSyncDurationMs: toNullInt64(req.LastSyncDurationMs),
 		ImageCount:         toNullInt32(req.ImageCount),
-		ReportedAt:         req.RequestCreatedTime,
+		ReportedAt:         reportedAt,
 		ArtifactIds:        artifactIDs,
 	})
 	if err != nil {
