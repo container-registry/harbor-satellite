@@ -252,4 +252,3 @@ func TestUpdateConfigHandler_RollbackFailureDoesNotCorruptResponse(t *testing.T)
 	require.NotContains(t, rr.Body.String(), "Failed to rollback transaction")
 	require.NoError(t, mock.ExpectationsWereMet())
 }
-
