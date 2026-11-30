@@ -91,9 +91,10 @@ Before pushing, verify your changes pass all checks:
 go test ./... -v -count=1
 
 # Run E2E tests
-task e2e         # runs e2e-test, e2e-byo and e2e-spiffe
+task e2e         # runs the standard, BYO, peer copy and SPIFFE E2E tests
 task e2e-test    # standard E2E
 task e2e-byo     # BYO registry E2E
+task e2e-peer-copy # air-gapped peer copy E2E
 task e2e-spiffe  # SPIFFE mTLS E2E
 task e2e-crash-recovery      # crash recovery with the local OCI store
 task e2e-crash-recovery-byo  # crash recovery with a BYO registry

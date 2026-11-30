@@ -98,6 +98,7 @@ tasks:
     cmds:
       - task: _e2e:test
       - task: _e2e:test-byo
+      - task: _e2e:test-peer-copy
       - task: _e2e:test-spiffe
 
   e2e-test:
@@ -109,6 +110,11 @@ tasks:
     desc: Run BYO registry E2E test
     cmds:
       - task: _e2e:test-byo
+
+  e2e-peer-copy:
+    desc: Run the air-gapped peer copy demo and E2E checks
+    cmds:
+      - task: _e2e:test-peer-copy
 
   e2e-spiffe:
     desc: Run SPIFFE E2E test
