@@ -69,6 +69,9 @@ func DefaultConfigDir() (string, error) {
 // ~/.local/share/satellite/oci; root gets /var/lib/satellite/oci. A relative
 // XDG_DATA_HOME is ignored, as the XDG base directory spec asks. homeDir is
 // called only for the fallback, so a missing home does not matter otherwise.
+// The default does not depend on configDir, so a second satellite run by the
+// same user must set its own --registry-data-dir; the layout lock rejects a
+// second process that opens the same layout.
 func defaultStoreDir(uid int, xdgDataHome string, homeDir func() (string, error)) (string, error) {
 	var dir string
 	switch {
