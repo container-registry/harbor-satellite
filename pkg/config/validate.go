@@ -1,14 +1,13 @@
 package config
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
-	"github.com/container-registry/harbor-satellite/internal/satellite/registry"
 	"github.com/robfig/cron/v3"
 	"github.com/rs/zerolog"
 )
@@ -56,12 +55,6 @@ func ValidateAndEnforceDefaults(config *Config, defaultGroundControlURL string) 
 		}
 	}
 
-	zotWarnings, zotErr := validateAndEnforceZotConfig(config, bringOwnRegistry)
-	warnings = append(warnings, zotWarnings...)
-	if zotErr != nil {
-		return nil, warnings, zotErr
-	}
-
 	warnings = append(warnings, validateAndEnforceCronSchedules(config)...)
 
 	tlsWarnings, tlsErr := validateTLSConfig(&config.AppConfig.TLS)
@@ -71,6 +64,10 @@ func ValidateAndEnforceDefaults(config *Config, defaultGroundControlURL string) 
 	}
 
 	warnings = append(warnings, validateRegistryFallbackConfig(config)...)
+
+	if err := validateAndEnforcePeerDistribution(config); err != nil {
+		return nil, warnings, err
+	}
 
 	warnings = append(warnings, validateAndEnforceAuditConfig(config)...)
 
@@ -244,11 +241,6 @@ func validateBringOwnRegistry(config *Config) ([]string, error) {
 		warnings = append(warnings, "username or password for custom registry is empty.")
 	}
 
-	if len(config.ZotConfigRaw) > 0 {
-		warnings = append(warnings, "redundant zot_config provided for bring_own_registry: `true`.")
-		config.ZotConfigRaw = json.RawMessage{}
-	}
-
 	return warnings, nil
 }
 
@@ -274,44 +266,155 @@ func validateAndEnforceCronSchedules(config *Config) []string {
 	return warnings
 }
 
-// validateAndEnforceZotConfig validates and defaults zot registry configuration.
-func validateAndEnforceZotConfig(config *Config, bringOwnRegistry bool) ([]string, error) {
-	var warnings []string
-
-	if bringOwnRegistry {
-		return warnings, nil
+// validateAndEnforcePeerDistribution defaults and checks the opt-in peer block.
+// An omitted block is left zero so existing configs do not grow a new section.
+func validateAndEnforcePeerDistribution(config *Config) error {
+	p := &config.AppConfig.PeerDistribution
+	if p.IsZero() {
+		return nil
 	}
 
-	needsDefault := len(config.ZotConfigRaw) == 0 || strings.TrimSpace(string(config.ZotConfigRaw)) == "{}"
-	if needsDefault {
-		warnings = append(warnings, fmt.Sprintf(
-			"empty zot_config provided. Defaulting to: %v", DefaultZotConfigJSON,
-		))
-		config.ZotConfigRaw = json.RawMessage(DefaultZotConfigJSON)
+	if err := enforcePeerDistributionDefaults(p); err != nil {
+		return err
 	}
 
-	var zotConfig registry.ZotConfig
-	if err := json.Unmarshal(config.ZotConfigRaw, &zotConfig); err != nil {
-		return nil, fmt.Errorf("invalid zot_config: %w", err)
+	if err := validatePeerList(p.StaticPeers, config.AppConfig.UseUnsecure, "static_peers"); err != nil {
+		return err
 	}
 
-	if zotConfig.HTTP.Address == "" || zotConfig.HTTP.Port == "" {
-		warnings = append(warnings, "zot_config missing required http address/port. Applying defaults.")
-		config.ZotConfigRaw = json.RawMessage(DefaultZotConfigJSON)
-		if err := json.Unmarshal(config.ZotConfigRaw, &zotConfig); err != nil {
-			return nil, fmt.Errorf("invalid default zot_config: %w", err)
+	return validatePeerList(p.GCPeers, config.AppConfig.UseUnsecure, "gc_peers")
+}
+
+func enforcePeerDistributionDefaults(p *PeerDistributionConfig) error {
+	switch p.ReachoutSats {
+	case "":
+		p.ReachoutSats = DefaultPeerReachoutSats
+	case "group", "global":
+	default:
+		return fmt.Errorf("peer_distribution.reachout_sats %q is invalid (expected group|global)", p.ReachoutSats)
+	}
+
+	if p.Timeout == "" {
+		p.Timeout = DefaultPeerTimeout
+	} else if d, err := time.ParseDuration(p.Timeout); err != nil || d <= 0 {
+		return fmt.Errorf("peer_distribution.timeout %q must be a duration greater than 0", p.Timeout)
+	}
+
+	if p.Retries == nil {
+		v := DefaultPeerRetries
+		p.Retries = &v
+	} else if *p.Retries < 0 {
+		return fmt.Errorf("peer_distribution.retries must be >= 0")
+	}
+
+	if p.Concurrency < 0 {
+		return fmt.Errorf("peer_distribution.concurrency must be >= 1")
+	}
+	if p.Concurrency == 0 {
+		p.Concurrency = DefaultPeerConcurrency
+	}
+
+	return nil
+}
+
+func validatePeerList(peers []PeerDescriptor, useUnsecure bool, field string) error {
+	for i, peer := range peers {
+		if err := validatePeerDescriptor(peer, useUnsecure, field, i); err != nil {
+			return err
 		}
 	}
 
-	if config.AppConfig.LocalRegistryCredentials.URL == "" {
-		warnings = append(warnings, fmt.Sprintf(
-			"remote registry URL is empty. Defaulting to value from zot_config %s",
-			DefaultRemoteRegistryURL,
-		))
-		config.AppConfig.LocalRegistryCredentials.URL = URL(zotConfig.GetRegistryURL())
+	return nil
+}
+
+func validatePeerDescriptor(peer PeerDescriptor, useUnsecure bool, field string, index int) error {
+	if strings.TrimSpace(peer.ID) == "" {
+		return fmt.Errorf("peer_distribution.%s[%d].id is required", field, index)
+	}
+	if strings.TrimSpace(string(peer.URL)) == "" {
+		return fmt.Errorf("peer_distribution.%s[%d].url is required", field, index)
 	}
 
-	return warnings, nil
+	parsed, err := url.ParseRequestURI(string(peer.URL))
+	if err != nil {
+		return fmt.Errorf("peer_distribution.%s[%d].url is invalid: %w", field, index, err)
+	}
+	if parsed.Hostname() == "" {
+		return fmt.Errorf("peer_distribution.%s[%d].url must include a host", field, index)
+	}
+	if parsed.User != nil {
+		return fmt.Errorf("peer_distribution.%s[%d].url must not include userinfo; use username and password fields for credentials", field, index)
+	}
+
+	if _, err := validateTLSConfig(&peer.TLS); err != nil {
+		return fmt.Errorf("peer_distribution.%s[%d].tls: %w", field, index, err)
+	}
+
+	return validatePeerTransport(parsed.Scheme, peerHasCredentials(peer), peer.TLS.SkipVerify, useUnsecure, field, index)
+}
+
+func peerHasCredentials(peer PeerDescriptor) bool {
+	return peer.Username != "" || peer.Password != ""
+}
+
+// ApplyRetainedPeerTransport keeps the local peer block when the fetched config
+// omitted it. When a kept or backfilled peer uses HTTP and this process is
+// already insecure, use_unsecure is set so validation accepts that peer. A
+// fetched peer block keeps its own fields, and an empty static_peers list is
+// filled from the local operator allow-list. A fetched use_unsecure of true
+// stays true.
+func ApplyRetainedPeerTransport(remote *Config, local PeerDistributionConfig, processUseUnsecure bool) {
+	if remote == nil {
+		return
+	}
+	omitted := remote.AppConfig.PeerDistribution.IsZero()
+	hadStaticPeers := len(remote.AppConfig.PeerDistribution.StaticPeers) > 0
+	PreservePeerDistribution(&remote.AppConfig.PeerDistribution, &local)
+	if !processUseUnsecure || remote.AppConfig.UseUnsecure {
+		return
+	}
+	keptHTTP := omitted && peerListUsesHTTP(local)
+	backfilledHTTP := !omitted && !hadStaticPeers && descriptorsUseHTTP(remote.AppConfig.PeerDistribution.StaticPeers)
+	if keptHTTP || backfilledHTTP {
+		remote.AppConfig.UseUnsecure = true
+	}
+}
+
+func peerListUsesHTTP(peers PeerDistributionConfig) bool {
+	return descriptorsUseHTTP(peers.StaticPeers) || descriptorsUseHTTP(peers.GCPeers)
+}
+
+func descriptorsUseHTTP(peers []PeerDescriptor) bool {
+	for _, peer := range peers {
+		parsed, err := url.Parse(string(peer.URL))
+		if err != nil {
+			continue
+		}
+		if parsed.Scheme == "http" {
+			return true
+		}
+	}
+	return false
+}
+
+func validatePeerTransport(scheme string, hasCreds, skipVerify, useUnsecure bool, field string, index int) error {
+	switch scheme {
+	case "http":
+		if !useUnsecure {
+			return fmt.Errorf("peer_distribution.%s[%d] uses HTTP but use_unsecure is false", field, index)
+		}
+		if hasCreds {
+			return fmt.Errorf("peer_distribution.%s[%d] must not send credentials over HTTP", field, index)
+		}
+	case "https":
+		if hasCreds && skipVerify {
+			return fmt.Errorf("peer_distribution.%s[%d] credentials require HTTPS with skip_verify=false", field, index)
+		}
+	default:
+		return fmt.Errorf("peer_distribution.%s[%d].url scheme %q is invalid (expected http|https)", field, index, scheme)
+	}
+
+	return nil
 }
 
 // validateRegistryFallbackConfig validates registry fallback settings when enabled.

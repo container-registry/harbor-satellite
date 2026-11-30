@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -19,8 +20,6 @@ type validateTestCase struct {
 }
 
 func TestValidateAndEnforceDefaults(t *testing.T) {
-	expectedZotConfigJSON := DefaultZotConfigJSON
-
 	tests := []validateTestCase{
 		{
 			name: "valid config",
@@ -31,7 +30,6 @@ func TestValidateAndEnforceDefaults(t *testing.T) {
 					StateReplicationInterval:  "0 * * * *",
 					RegisterSatelliteInterval: "*/5 * * * *",
 				},
-				ZotConfigRaw: []byte(`{"distSpecVersion":"1.1.0"}`),
 			},
 			expectError:    false,
 			expectWarnings: true,
@@ -55,7 +53,6 @@ func TestValidateAndEnforceDefaults(t *testing.T) {
 					StateReplicationInterval:  DefaultFetchAndReplicateCronExpr,
 					RegisterSatelliteInterval: DefaultZTRCronExpr,
 				},
-				ZotConfigRaw: []byte(expectedZotConfigJSON),
 			},
 		},
 		{
@@ -64,24 +61,9 @@ func TestValidateAndEnforceDefaults(t *testing.T) {
 				AppConfig: AppConfig{
 					GroundControlURL: URL("ht@tp://bad-url"),
 				},
-				ZotConfigRaw: []byte(DefaultZotConfigJSON),
 			},
 			expectError:    false,
 			expectWarnings: true,
-		},
-		{
-			name: "empty zot config - fallback to default",
-			config: &Config{
-				AppConfig: AppConfig{
-					GroundControlURL: URL("https://example.com"),
-				},
-				ZotConfigRaw: []byte(""),
-			},
-			expectError:    false,
-			expectWarnings: true,
-			expectedConfig: &Config{
-				ZotConfigRaw: []byte(expectedZotConfigJSON),
-			},
 		},
 		{
 			name: "invalid log level",
@@ -90,7 +72,6 @@ func TestValidateAndEnforceDefaults(t *testing.T) {
 					GroundControlURL: URL("https://example.com"),
 					LogLevel:         "badlevel",
 				},
-				ZotConfigRaw: []byte(DefaultZotConfigJSON),
 			},
 			expectError:    false,
 			expectWarnings: true,
@@ -108,7 +89,6 @@ func TestValidateAndEnforceDefaults(t *testing.T) {
 					StateReplicationInterval:  "bad cron",
 					RegisterSatelliteInterval: "also bad",
 				},
-				ZotConfigRaw: []byte(DefaultZotConfigJSON),
 			},
 			expectError:    false,
 			expectWarnings: true,
@@ -181,30 +161,12 @@ func TestValidateAndEnforceDefaults(t *testing.T) {
 			expectWarnings: true,
 		},
 		{
-			name: "bring own registry with redundant zot config warns",
-			config: &Config{
-				AppConfig: AppConfig{
-					GroundControlURL: URL("https://example.com"),
-					BringOwnRegistry: true,
-					LocalRegistryCredentials: RegistryCredentials{
-						URL:      URL("https://myregistry.example.com"),
-						Username: "user",
-						Password: "pass",
-					},
-				},
-				ZotConfigRaw: []byte(`{"distSpecVersion":"1.1.0"}`),
-			},
-			expectError:    false,
-			expectWarnings: true,
-		},
-		{
 			name: "invalid heartbeat interval defaults",
 			config: &Config{
 				AppConfig: AppConfig{
 					GroundControlURL:  URL("https://example.com"),
 					HeartbeatInterval: "invalid cron",
 				},
-				ZotConfigRaw: []byte(DefaultZotConfigJSON),
 			},
 			expectError:    false,
 			expectWarnings: true,
@@ -223,7 +185,6 @@ func TestValidateAndEnforceDefaults(t *testing.T) {
 					RegisterSatelliteInterval: "",
 					HeartbeatInterval:         "",
 				},
-				ZotConfigRaw: []byte(DefaultZotConfigJSON),
 			},
 			expectError:    false,
 			expectWarnings: true,
@@ -272,9 +233,6 @@ func TestValidateAndEnforceDefaults(t *testing.T) {
 				if exp.HeartbeatInterval != "" {
 					require.Equal(t, exp.HeartbeatInterval, got.HeartbeatInterval)
 				}
-				if len(tt.expectedConfig.ZotConfigRaw) > 0 {
-					require.JSONEq(t, string(tt.expectedConfig.ZotConfigRaw), string(config.ZotConfigRaw))
-				}
 			}
 		})
 	}
@@ -297,7 +255,6 @@ func TestValidateTLSConfig(t *testing.T) {
 					KeyFile:  keyFile,
 				},
 			},
-			ZotConfigRaw: []byte(DefaultZotConfigJSON),
 		}
 
 		_, warnings, err := ValidateAndEnforceDefaults(config, DefaultGroundControlURL)
@@ -317,7 +274,6 @@ func TestValidateTLSConfig(t *testing.T) {
 					CertFile: certFile,
 				},
 			},
-			ZotConfigRaw: []byte(DefaultZotConfigJSON),
 		}
 
 		_, _, err := ValidateAndEnforceDefaults(config, DefaultGroundControlURL)
@@ -337,7 +293,6 @@ func TestValidateTLSConfig(t *testing.T) {
 					KeyFile: keyFile,
 				},
 			},
-			ZotConfigRaw: []byte(DefaultZotConfigJSON),
 		}
 
 		_, _, err := ValidateAndEnforceDefaults(config, DefaultGroundControlURL)
@@ -358,7 +313,6 @@ func TestValidateTLSConfig(t *testing.T) {
 					KeyFile:  keyFile,
 				},
 			},
-			ZotConfigRaw: []byte(DefaultZotConfigJSON),
 		}
 
 		_, _, err := ValidateAndEnforceDefaults(config, DefaultGroundControlURL)
@@ -379,7 +333,6 @@ func TestValidateTLSConfig(t *testing.T) {
 					SkipVerify: true,
 				},
 			},
-			ZotConfigRaw: []byte(DefaultZotConfigJSON),
 		}
 
 		_, warnings, err := ValidateAndEnforceDefaults(config, DefaultGroundControlURL)
@@ -401,7 +354,6 @@ func TestValidateRegistryFallbackConfig(t *testing.T) {
 			AppConfig: AppConfig{
 				GroundControlURL: URL("https://example.com"),
 			},
-			ZotConfigRaw: []byte(DefaultZotConfigJSON),
 		}
 	}
 
@@ -499,7 +451,6 @@ func TestUseUnsecureEnvVar(t *testing.T) {
 			AppConfig: AppConfig{
 				GroundControlURL: URL("https://example.com"),
 			},
-			ZotConfigRaw: []byte(DefaultZotConfigJSON),
 		}
 	}
 
@@ -762,6 +713,448 @@ func TestAuditConfig_Equal(t *testing.T) {
 		explicit.Syslog.Enabled = boolPtr(true)
 		require.True(t, fileCfg().Equal(explicit))
 	})
+}
+
+func TestValidatePeerDistributionConfig(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			AppConfig: AppConfig{
+				GroundControlURL: URL("https://example.com"),
+			},
+		}
+	}
+	httpsPeer := PeerDescriptor{
+		ID:     "satellite-a",
+		URL:    URL("https://satellite-a.example:5000"),
+		Groups: []string{"edge-site-a"},
+	}
+
+	t.Run("omitted block stays zero", func(t *testing.T) {
+		cfg := base()
+		result, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.NoError(t, err)
+		require.True(t, result.AppConfig.PeerDistribution.IsZero())
+	})
+
+	t.Run("enabled false with valid https peer", func(t *testing.T) {
+		cfg := base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			Enabled:     false,
+			StaticPeers: []PeerDescriptor{httpsPeer},
+		}
+		result, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.NoError(t, err)
+		require.False(t, result.AppConfig.PeerDistribution.Enabled)
+		require.Equal(t, DefaultPeerReachoutSats, result.AppConfig.PeerDistribution.ReachoutSats)
+		require.Equal(t, DefaultPeerTimeout, result.AppConfig.PeerDistribution.Timeout)
+		require.NotNil(t, result.AppConfig.PeerDistribution.Retries)
+		require.Equal(t, DefaultPeerRetries, *result.AppConfig.PeerDistribution.Retries)
+		require.Equal(t, DefaultPeerConcurrency, result.AppConfig.PeerDistribution.Concurrency)
+	})
+
+	t.Run("explicit zero retries is kept", func(t *testing.T) {
+		cfg := base()
+		require.NoError(t, json.Unmarshal([]byte(`{"app_config":{"peer_distribution":{"retries":0}}}`), cfg))
+		result, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.NoError(t, err)
+		require.NotNil(t, result.AppConfig.PeerDistribution.Retries)
+		require.Equal(t, 0, *result.AppConfig.PeerDistribution.Retries)
+
+		out, err := json.Marshal(result.AppConfig.PeerDistribution)
+		require.NoError(t, err)
+		require.Contains(t, string(out), `"retries":0`)
+	})
+
+	t.Run("reachout global is accepted", func(t *testing.T) {
+		cfg := base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{ReachoutSats: "global"}
+		result, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.NoError(t, err)
+		require.Equal(t, "global", result.AppConfig.PeerDistribution.ReachoutSats)
+	})
+
+	t.Run("reachout other is rejected", func(t *testing.T) {
+		cfg := base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{ReachoutSats: "other"}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.ErrorContains(t, err, "reachout_sats")
+	})
+
+	t.Run("anonymous http requires use_unsecure", func(t *testing.T) {
+		t.Setenv("USE_UNSECURE", "")
+		cfg := base()
+		cfg.AppConfig.UseUnsecure = true
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{ID: "a", URL: URL("http://satellite-a:5000")}},
+		}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.NoError(t, err)
+
+		cfg = base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{ID: "a", URL: URL("http://satellite-a:5000")}},
+		}
+		_, _, err = ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.ErrorContains(t, err, "use_unsecure")
+	})
+
+	t.Run("http with credentials is rejected", func(t *testing.T) {
+		t.Setenv("USE_UNSECURE", "")
+		cfg := base()
+		cfg.AppConfig.UseUnsecure = true
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{
+				ID: "a", URL: URL("http://satellite-a:5000"), Username: "u", Password: "p",
+			}},
+		}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.ErrorContains(t, err, "credentials")
+	})
+
+	t.Run("http url userinfo is rejected", func(t *testing.T) {
+		t.Setenv("USE_UNSECURE", "")
+		cfg := base()
+		cfg.AppConfig.UseUnsecure = true
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{
+				ID: "a", URL: URL("http://user:pass@satellite-a:5000"),
+			}},
+		}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.ErrorContains(t, err, "userinfo")
+	})
+
+	t.Run("https url userinfo is rejected", func(t *testing.T) {
+		cfg := base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{
+				ID: "a", URL: URL("https://user:pass@satellite-a:5000"),
+			}},
+		}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.ErrorContains(t, err, "userinfo")
+	})
+
+	t.Run("https credentials with skip_verify are rejected", func(t *testing.T) {
+		cfg := base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{
+				ID: "a", URL: URL("https://satellite-a:5000"), Password: "p",
+				TLS: TLSConfig{SkipVerify: true},
+			}},
+		}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.ErrorContains(t, err, "skip_verify")
+	})
+
+	t.Run("https credentials with verification are accepted", func(t *testing.T) {
+		cfg := base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{
+				ID: "a", URL: URL("https://satellite-a:5000"), Password: "p",
+			}},
+		}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.NoError(t, err)
+	})
+
+	t.Run("peer tls cert without key is rejected", func(t *testing.T) {
+		cfg := base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{
+				ID: "a", URL: URL("https://satellite-a:5000"),
+				TLS: TLSConfig{CertFile: "/tmp/peer-cert.pem"},
+			}},
+		}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.ErrorContains(t, err, "both cert_file and key_file must be provided")
+	})
+
+	t.Run("peer tls missing ca file is rejected", func(t *testing.T) {
+		cfg := base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{
+				ID: "a", URL: URL("https://satellite-a:5000"),
+				TLS: TLSConfig{CAFile: "/nonexistent/peer-ca.pem"},
+			}},
+		}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.ErrorContains(t, err, "ca_file not found")
+	})
+
+	t.Run("peer tls cert and key files are accepted", func(t *testing.T) {
+		dir := t.TempDir()
+		certFile := filepath.Join(dir, "cert.pem")
+		keyFile := filepath.Join(dir, "key.pem")
+		require.NoError(t, os.WriteFile(certFile, []byte("cert"), 0o600))
+		require.NoError(t, os.WriteFile(keyFile, []byte("key"), 0o600))
+
+		cfg := base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{
+				ID: "a", URL: URL("https://satellite-a:5000"),
+				TLS: TLSConfig{CertFile: certFile, KeyFile: keyFile},
+			}},
+		}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.NoError(t, err)
+	})
+
+	t.Run("empty gc_peers is valid", func(t *testing.T) {
+		cfg := base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{httpsPeer},
+			GCPeers:     []PeerDescriptor{},
+		}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.NoError(t, err)
+	})
+
+	t.Run("missing peer id or url is rejected", func(t *testing.T) {
+		cfg := base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{URL: URL("https://satellite-a:5000")}},
+		}
+		_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.ErrorContains(t, err, "id is required")
+
+		cfg = base()
+		cfg.AppConfig.PeerDistribution = PeerDistributionConfig{
+			StaticPeers: []PeerDescriptor{{ID: "a"}},
+		}
+		_, _, err = ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+		require.ErrorContains(t, err, "url is required")
+	})
+
+	tests := []struct {
+		name string
+		peer PeerDistributionConfig
+		want string
+	}{
+		{
+			name: "unparseable peer url",
+			peer: PeerDistributionConfig{
+				StaticPeers: []PeerDescriptor{{ID: "a", URL: URL("not a url")}},
+			},
+			want: "url is invalid",
+		},
+		{
+			name: "opaque peer url",
+			peer: PeerDistributionConfig{
+				StaticPeers: []PeerDescriptor{{ID: "a", URL: URL("https:peer-a")}},
+			},
+			want: "must include a host",
+		},
+		{
+			name: "unsupported peer url scheme",
+			peer: PeerDistributionConfig{
+				StaticPeers: []PeerDescriptor{{ID: "a", URL: URL("ftp://satellite-a.example:5000")}},
+			},
+			want: "scheme",
+		},
+		{
+			name: "invalid timeout",
+			peer: PeerDistributionConfig{
+				StaticPeers: []PeerDescriptor{httpsPeer},
+				Timeout:     "soon",
+			},
+			want: "timeout",
+		},
+		{
+			name: "non-positive timeout",
+			peer: PeerDistributionConfig{
+				StaticPeers: []PeerDescriptor{httpsPeer},
+				Timeout:     "0s",
+			},
+			want: "timeout",
+		},
+		{
+			name: "negative retries",
+			peer: PeerDistributionConfig{
+				StaticPeers: []PeerDescriptor{httpsPeer},
+				Retries:     intPtr(-1),
+			},
+			want: "retries",
+		},
+		{
+			name: "negative concurrency",
+			peer: PeerDistributionConfig{
+				StaticPeers: []PeerDescriptor{httpsPeer},
+				Concurrency: -1,
+			},
+			want: "concurrency",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := base()
+			cfg.AppConfig.PeerDistribution = tt.peer
+			_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
+}
+
+func TestPeerDistributionJSONOmitsAbsentBlock(t *testing.T) {
+	omitted, err := json.Marshal(Config{})
+	require.NoError(t, err)
+	require.NotContains(t, string(omitted), "peer_distribution")
+
+	emptySlices, err := json.Marshal(Config{
+		AppConfig: AppConfig{
+			PeerDistribution: PeerDistributionConfig{GCPeers: []PeerDescriptor{}},
+		},
+	})
+	require.NoError(t, err)
+	require.NotContains(t, string(emptySlices), "peer_distribution")
+
+	present, err := json.Marshal(Config{
+		AppConfig: AppConfig{
+			PeerDistribution: PeerDistributionConfig{
+				StaticPeers: []PeerDescriptor{{ID: "satellite-a", URL: "https://satellite-a.example:5000"}},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Contains(t, string(present), `"peer_distribution"`)
+}
+
+func TestPreservePeerDistribution(t *testing.T) {
+	local := PeerDistributionConfig{
+		Enabled:     false,
+		LocalGroups: []string{"edge-site-a"},
+		StaticPeers: []PeerDescriptor{{ID: "satellite-a", URL: URL("https://satellite-a.example:5000")}},
+	}
+
+	t.Run("zero remote keeps local", func(t *testing.T) {
+		remote := PeerDistributionConfig{}
+		PreservePeerDistribution(&remote, &local)
+		require.Equal(t, local, remote)
+	})
+
+	t.Run("populated remote keeps its fields and local static peers", func(t *testing.T) {
+		remote := PeerDistributionConfig{
+			Enabled:     true,
+			LocalGroups: []string{"from-gc"},
+		}
+		PreservePeerDistribution(&remote, &local)
+		require.True(t, remote.Enabled)
+		require.Equal(t, []string{"from-gc"}, remote.LocalGroups)
+		require.Equal(t, local.StaticPeers, remote.StaticPeers)
+	})
+
+	t.Run("explicit remote enabled false keeps local static peers", func(t *testing.T) {
+		var remote Config
+		require.NoError(t, json.Unmarshal([]byte(`{"app_config":{"peer_distribution":{"enabled":false}}}`), &remote))
+		peers := remote.AppConfig.PeerDistribution
+		PreservePeerDistribution(&peers, &local)
+		require.False(t, peers.Enabled)
+		require.Equal(t, local.StaticPeers, peers.StaticPeers)
+	})
+
+	t.Run("remote gc peers keep local static peers", func(t *testing.T) {
+		var remote Config
+		require.NoError(t, json.Unmarshal([]byte(`{"app_config":{"peer_distribution":{"enabled":true,"gc_peers":[{"id":"satellite-b","url":"https://satellite-b.example:5000"}]}}}`), &remote))
+		peers := remote.AppConfig.PeerDistribution
+		PreservePeerDistribution(&peers, &local)
+		require.True(t, peers.Enabled)
+		require.Equal(t, local.StaticPeers, peers.StaticPeers)
+		require.Equal(t, "satellite-b", peers.GCPeers[0].ID)
+	})
+
+	t.Run("remote static peers stay", func(t *testing.T) {
+		remote := PeerDistributionConfig{
+			Enabled:     true,
+			StaticPeers: []PeerDescriptor{{ID: "satellite-c", URL: URL("https://satellite-c.example:5000")}},
+			GCPeers:     []PeerDescriptor{{ID: "satellite-b", URL: URL("https://satellite-b.example:5000")}},
+		}
+		PreservePeerDistribution(&remote, &local)
+		require.Equal(t, "satellite-c", remote.StaticPeers[0].ID)
+		require.Equal(t, "satellite-b", remote.GCPeers[0].ID)
+	})
+
+	t.Run("omitted remote block keeps local", func(t *testing.T) {
+		var remote Config
+		require.NoError(t, json.Unmarshal([]byte(`{"app_config":{}}`), &remote))
+		peers := remote.AppConfig.PeerDistribution
+		PreservePeerDistribution(&peers, &local)
+		require.Equal(t, local, peers)
+	})
+}
+
+func TestApplyRetainedPeerTransport(t *testing.T) {
+	t.Setenv("USE_UNSECURE", "")
+
+	httpPeers := PeerDistributionConfig{
+		StaticPeers: []PeerDescriptor{{ID: "a", URL: URL("http://satellite-a:5000")}},
+	}
+	httpsPeers := PeerDistributionConfig{
+		StaticPeers: []PeerDescriptor{{ID: "a", URL: URL("https://satellite-a.example:5000")}},
+	}
+
+	t.Run("omitted remote keeps an http peer and use_unsecure", func(t *testing.T) {
+		remote := omittedRemoteConfig(t)
+		ApplyRetainedPeerTransport(&remote, httpPeers, true)
+		require.True(t, remote.AppConfig.UseUnsecure)
+		require.Equal(t, httpPeers.StaticPeers, remote.AppConfig.PeerDistribution.StaticPeers)
+
+		_, _, err := ValidateAndEnforceDefaults(&remote, DefaultGroundControlURL)
+		require.NoError(t, err)
+	})
+
+	t.Run("https peers leave use_unsecure unset", func(t *testing.T) {
+		remote := omittedRemoteConfig(t)
+		ApplyRetainedPeerTransport(&remote, httpsPeers, true)
+		require.False(t, remote.AppConfig.UseUnsecure)
+
+		_, _, err := ValidateAndEnforceDefaults(&remote, DefaultGroundControlURL)
+		require.NoError(t, err)
+	})
+
+	t.Run("fetched disabled block keeps local static peers", func(t *testing.T) {
+		var remote Config
+		require.NoError(t, json.Unmarshal([]byte(`{"app_config":{"ground_control_url":"https://gc.example","peer_distribution":{"enabled":false}}}`), &remote))
+		ApplyRetainedPeerTransport(&remote, httpPeers, true)
+		require.True(t, remote.AppConfig.UseUnsecure)
+		require.False(t, remote.AppConfig.PeerDistribution.Enabled)
+		require.Equal(t, httpPeers.StaticPeers, remote.AppConfig.PeerDistribution.StaticPeers)
+
+		_, _, err := ValidateAndEnforceDefaults(&remote, DefaultGroundControlURL)
+		require.NoError(t, err)
+	})
+
+	t.Run("secure process does not keep an http peer valid", func(t *testing.T) {
+		remote := omittedRemoteConfig(t)
+		ApplyRetainedPeerTransport(&remote, httpPeers, false)
+		require.False(t, remote.AppConfig.UseUnsecure)
+
+		_, _, err := ValidateAndEnforceDefaults(&remote, DefaultGroundControlURL)
+		require.ErrorContains(t, err, "use_unsecure")
+	})
+
+	t.Run("fetched use_unsecure true stays true", func(t *testing.T) {
+		var remote Config
+		require.NoError(t, json.Unmarshal([]byte(`{"app_config":{"ground_control_url":"https://gc.example","use_unsecure":true}}`), &remote))
+		ApplyRetainedPeerTransport(&remote, httpsPeers, false)
+		require.True(t, remote.AppConfig.UseUnsecure)
+		require.Equal(t, httpsPeers.StaticPeers, remote.AppConfig.PeerDistribution.StaticPeers)
+	})
+
+	t.Run("http gc peer keeps use_unsecure", func(t *testing.T) {
+		remote := omittedRemoteConfig(t)
+		local := PeerDistributionConfig{
+			GCPeers: []PeerDescriptor{{ID: "g", URL: URL("http://gc-peer:5000")}},
+		}
+		ApplyRetainedPeerTransport(&remote, local, true)
+		require.True(t, remote.AppConfig.UseUnsecure)
+	})
+}
+
+func omittedRemoteConfig(t *testing.T) Config {
+	t.Helper()
+	var remote Config
+	require.NoError(t, json.Unmarshal([]byte(`{"app_config":{"ground_control_url":"https://gc.example"}}`), &remote))
+	return remote
 }
 
 func intPtr(i int) *int    { return &i }
