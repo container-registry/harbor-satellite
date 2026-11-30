@@ -115,17 +115,27 @@ func TestRenderObjectInEveryFormat(t *testing.T) {
 }
 
 func TestRenderTableEmptyList(t *testing.T) {
-	out, err := render(outputTable, []byte(`[]`))
+	for _, body := range []string{`[]`, `null`} {
+		out, err := render(outputTable, []byte(body))
+		require.NoError(t, err)
+		require.Equal(t, "No resources found.\n", string(out), "body %s", body)
+	}
+}
+
+func TestRenderTableStripsControlCharacters(t *testing.T) {
+	out, err := render(outputTable, []byte(`[{"name":"a\u001b[2Jb\rc\fd"}]`))
 	require.NoError(t, err)
-	require.Equal(t, "No resources found.\n", string(out))
+	require.NotContains(t, string(out), "\x1b")
+	require.NotContains(t, string(out), "\r")
+	require.NotContains(t, string(out), "\f")
 }
 
 func TestRenderNonJSONFallsBackToRawBody(t *testing.T) {
-	body := []byte("Created\n")
+	body := []byte("yes\n")
 	for _, format := range []outputFormat{outputJSON, outputYAML, outputTable} {
 		out, err := render(format, body)
 		require.NoError(t, err)
-		require.Equal(t, "Created\n", string(out), "format %s", format)
+		require.Equal(t, "yes\n", string(out), "format %s", format)
 	}
 }
 
