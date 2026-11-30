@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/container-registry/harbor-satellite/internal/groundcontrol/cli/common"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/harborhealth"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/migrator"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/server"
@@ -37,7 +38,9 @@ func newServeCommand(deps serveDependencies) *cobra.Command {
 		Short: "Run the Ground Control server",
 		Args:  cobra.NoArgs,
 		// Override the root hook: a local server needs no administration client.
-		PersistentPreRunE: func(_ *cobra.Command, _ []string) error { return nil },
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			return common.ValidateOutputFlag(cmd)
+		},
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runServe(cmd.Context(), cmd.OutOrStdout(), deps)
 		},

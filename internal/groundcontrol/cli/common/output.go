@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"unicode"
 
 	"github.com/spf13/cobra"
 	"sigs.k8s.io/yaml"
@@ -28,6 +29,17 @@ const (
 
 	outputFlagName = "output"
 )
+
+// ValidateOutputFlag rejects an invalid --output value on the given command.
+// Commands that override the root pre-run hook call it themselves.
+func ValidateOutputFlag(cmd *cobra.Command) error {
+	flag := cmd.Flag("output")
+	if flag == nil {
+		return nil
+	}
+	_, err := parseOutputFormat(flag.Value.String())
+	return err
+}
 
 // parseOutputFormat validates an --output value.
 func parseOutputFormat(value string) (outputFormat, error) {
@@ -78,6 +90,9 @@ func renderJSON(body []byte) []byte {
 }
 
 func renderYAML(body []byte) []byte {
+	if !json.Valid(body) {
+		return withTrailingNewline(body)
+	}
 	out, err := yaml.JSONToYAML(body)
 	if err != nil {
 		return withTrailingNewline(body)
@@ -91,6 +106,9 @@ func renderTable(body []byte) []byte {
 		return withTrailingNewline(body)
 	}
 	switch value := data.(type) {
+	case nil:
+		// An empty list query is serialized as null.
+		return []byte("No resources found.\n")
 	case []any:
 		return tableFromSlice(value)
 	case map[string]any:
@@ -292,8 +310,15 @@ func compactJSON(value any) string {
 	return string(encoded)
 }
 
+// sanitizeCell replaces every control character, including ESC and carriage
+// return, so a stored value cannot move the cursor or inject escape sequences.
 func sanitizeCell(value string) string {
-	return strings.ReplaceAll(strings.ReplaceAll(value, "\n", " "), "\t", " ")
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, value)
 }
 
 func withTrailingNewline(body []byte) []byte {
