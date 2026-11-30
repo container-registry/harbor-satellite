@@ -10,10 +10,10 @@ import (
 	"reflect"
 	"strings"
 
-	"github.com/container-registry/harbor-satellite/internal/env"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/database"
-	auditlog "github.com/container-registry/harbor-satellite/internal/groundcontrol/logger"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/utils"
+	"github.com/container-registry/harbor-satellite/internal/shared/env"
+	auditlog "github.com/container-registry/harbor-satellite/internal/shared/logger"
 	jsonpatch "github.com/evanphx/json-patch"
 	"github.com/lib/pq"
 )
@@ -194,12 +194,6 @@ func (s *Server) CreateConfig(w http.ResponseWriter, r *http.Request) {
 		if !committed {
 			if err := tx.Rollback(); err != nil {
 				log.Printf("Error: Failed to rollback transaction for failed process: %v", err)
-				err := &AppError{
-					Message: "Error: Failed to rollback transaction",
-					Code:    http.StatusInternalServerError,
-				}
-				HandleAppError(w, err)
-				return
 			}
 		}
 	}()
@@ -304,12 +298,6 @@ func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request, configName
 		if !committed {
 			if err := tx.Rollback(); err != nil {
 				log.Printf("Error: Failed to rollback transaction for failed process: %v", err)
-				err := &AppError{
-					Message: "Error: Failed to rollback transaction",
-					Code:    http.StatusInternalServerError,
-				}
-				HandleAppError(w, err)
-				return
 			}
 		}
 	}()
@@ -456,15 +444,14 @@ func (s *Server) SetSatelliteConfig(w http.ResponseWriter, r *http.Request) {
 		if !committed {
 			if err := tx.Rollback(); err != nil {
 				log.Printf("Error: Failed to rollback transaction for failed process: %v", err)
-				err := &AppError{
-					Message: "Error: Failed to rollback transaction",
-					Code:    http.StatusInternalServerError,
-				}
-				HandleAppError(w, err)
-				return
 			}
 		}
 	}()
+
+	if err := lockGroupMembership(r.Context(), tx); err != nil {
+		HandleAppError(w, err)
+		return
+	}
 
 	q := s.dbQueries.WithTx(tx)
 

@@ -1,7 +1,5 @@
 package config
 
-import "encoding/json"
-
 // Threadsafe getter functions to fetch config data.
 
 func (cm *ConfigManager) IsZTRDone() bool {
@@ -156,13 +154,6 @@ func (cm *ConfigManager) GetToken() string {
 	return cm.Token
 }
 
-func (cm *ConfigManager) GetRawZotConfig() json.RawMessage {
-	cm.mu.RLock()
-	defer cm.mu.RUnlock()
-
-	return cm.config.ZotConfigRaw
-}
-
 func (cm *ConfigManager) GetConfig() *Config {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
@@ -217,6 +208,13 @@ func (cm *ConfigManager) GetHarborRegistryURL() string {
 	defer cm.mu.RUnlock()
 
 	return cm.config.AppConfig.HarborRegistryURL
+}
+
+func (cm *ConfigManager) GetPeerDistributionConfig() PeerDistributionConfig {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+
+	return cm.config.AppConfig.PeerDistribution
 }
 
 func (cm *ConfigManager) GetDirectDeliveryConfig() DirectDeliveryConfig {

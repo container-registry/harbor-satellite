@@ -41,6 +41,13 @@ func mockSyncFlow(mock sqlmock.Sqlmock, name string, now time.Time, refs []strin
 		WithArgs(name).
 		WillReturnRows(satRows)
 
+	// Mock the credential-expiry lookup before processing cached images.
+	robotRows := sqlmock.NewRows([]string{"id", "robot_name", "robot_secret_hash", "robot_id", "satellite_id", "robot_expiry", "created_at", "updated_at"}).
+		AddRow(1, "robot$satellite-"+name, "hashed-secret", "100", 1, sql.NullTime{}, now, now)
+	mock.ExpectQuery("SELECT .+ FROM robot_accounts WHERE satellite_id").
+		WithArgs(int32(1)).
+		WillReturnRows(robotRows)
+
 	if len(refs) > 0 {
 		mock.ExpectExec("INSERT INTO artifacts").
 			WithArgs(pq.Array(refs), pq.Array(sizes)).
@@ -116,6 +123,13 @@ func TestSyncHandler_NoCachedImages(t *testing.T) {
 	mock.ExpectQuery("SELECT .+ FROM satellites WHERE name").
 		WithArgs("edge-01").
 		WillReturnRows(satRows)
+
+	// Mock GetRobotAccBySatelliteID
+	robotRows := sqlmock.NewRows([]string{"id", "robot_name", "robot_secret_hash", "robot_id", "satellite_id", "robot_expiry", "created_at", "updated_at"}).
+		AddRow(1, "robot$satellite-edge-01", "hashed-secret", "100", 1, sql.NullTime{}, now, now)
+	mock.ExpectQuery("SELECT .+ FROM robot_accounts WHERE satellite_id").
+		WithArgs(int32(1)).
+		WillReturnRows(robotRows)
 
 	statusRows := sqlmock.NewRows([]string{
 		"id", "satellite_id", "activity", "latest_state_digest", "latest_config_digest",
@@ -305,6 +319,13 @@ func TestSyncHandler_BatchInsertArtifactsFails(t *testing.T) {
 		WithArgs("edge-01").
 		WillReturnRows(satRows)
 
+	// Mock GetRobotAccBySatelliteID
+	robotRows := sqlmock.NewRows([]string{"id", "robot_name", "robot_secret_hash", "robot_id", "satellite_id", "robot_expiry", "created_at", "updated_at"}).
+		AddRow(1, "robot$satellite-edge-01", "hashed-secret", "100", 1, sql.NullTime{}, now, now)
+	mock.ExpectQuery("SELECT .+ FROM robot_accounts WHERE satellite_id").
+		WithArgs(int32(1)).
+		WillReturnRows(robotRows)
+
 	mock.ExpectExec("INSERT INTO artifacts").
 		WithArgs(
 			pq.Array([]string{"localhost:8585/nginx:latest@sha256:abc"}),
@@ -421,8 +442,6 @@ func TestSyncHandler_OversizedCachedImages(t *testing.T) {
 
 	require.Equal(t, http.StatusRequestEntityTooLarge, rr.Code)
 
-	require.Equal(t, http.StatusRequestEntityTooLarge, rr.Code)
-
 	// Expect that NO DB queries were executed because it was rejected early
 	require.NoError(t, mock.ExpectationsWereMet())
 }
@@ -490,5 +509,17 @@ func TestSyncHandler_TrailingJSON(t *testing.T) {
 
 	require.Equal(t, http.StatusBadRequest, rr.Code)
 
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestSyncHandler_OversizedTrailingWhitespace(t *testing.T) {
+	server, mock := newMockServer(t)
+	payload := append([]byte(`{"name":"edge-oversized"}`), bytes.Repeat([]byte(" "), 5*1024*1024)...)
+	req := httptest.NewRequest(http.MethodPost, "/satellites/sync", bytes.NewReader(payload))
+	rr := httptest.NewRecorder()
+
+	server.SyncSatellite(rr, req)
+
+	require.Equal(t, http.StatusRequestEntityTooLarge, rr.Code)
 	require.NoError(t, mock.ExpectationsWereMet())
 }

@@ -1,7 +1,6 @@
 package config
 
 import (
-	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,9 +8,8 @@ import (
 
 func TestConfigManagerModifiers(t *testing.T) {
 	cfg := &Config{
-		AppConfig:    AppConfig{},
-		StateConfig:  StateConfig{},
-		ZotConfigRaw: json.RawMessage(`{"storage": {}}`),
+		AppConfig:   AppConfig{},
+		StateConfig: StateConfig{},
 	}
 	cm, err := NewConfigManager("", "", "", "", true, cfg)
 	require.NoError(t, err)
@@ -78,6 +76,24 @@ func TestConfigManagerModifiers(t *testing.T) {
 			},
 		},
 		{
+			name: "SetPeerDistributionConfig",
+			mutator: SetPeerDistributionConfig(PeerDistributionConfig{
+				Enabled:      false,
+				LocalGroups:  []string{"edge-site-a"},
+				ReachoutSats: "group",
+				StaticPeers: []PeerDescriptor{{
+					ID:     "satellite-a",
+					URL:    URL("https://satellite-a.example:5000"),
+					Groups: []string{"edge-site-a"},
+				}},
+			}),
+			check: func(t *testing.T, c *Config) {
+				require.False(t, c.AppConfig.PeerDistribution.Enabled)
+				require.Equal(t, []string{"edge-site-a"}, c.AppConfig.PeerDistribution.LocalGroups)
+				require.Equal(t, "satellite-a", c.AppConfig.PeerDistribution.StaticPeers[0].ID)
+			},
+		},
+		{
 			name: "SetRegistryFallbackConfig",
 			mutator: SetRegistryFallbackConfig(RegistryFallbackConfig{
 				Enabled:    true,
@@ -109,7 +125,6 @@ func TestGetRegistryFallbackConfig(t *testing.T) {
 				Runtimes:   []string{"containerd", "docker"},
 			},
 		},
-		ZotConfigRaw: json.RawMessage(`{}`),
 	}
 
 	cm, err := NewConfigManager("", "", "", "", true, cfg)
@@ -121,10 +136,27 @@ func TestGetRegistryFallbackConfig(t *testing.T) {
 	require.Equal(t, []string{"containerd", "docker"}, got.Runtimes)
 }
 
+func TestGetPeerDistributionConfig(t *testing.T) {
+	cfg := &Config{
+		AppConfig: AppConfig{
+			PeerDistribution: PeerDistributionConfig{
+				Enabled:     false,
+				LocalGroups: []string{"edge-site-a"},
+			},
+		},
+	}
+
+	cm, err := NewConfigManager("", "", "", "", true, cfg)
+	require.NoError(t, err)
+
+	got := cm.GetPeerDistributionConfig()
+	require.False(t, got.Enabled)
+	require.Equal(t, []string{"edge-site-a"}, got.LocalGroups)
+}
+
 func TestGetRegistryFallbackConfigEmpty(t *testing.T) {
 	cfg := &Config{
-		AppConfig:    AppConfig{},
-		ZotConfigRaw: json.RawMessage(`{}`),
+		AppConfig: AppConfig{},
 	}
 
 	cm, err := NewConfigManager("", "", "", "", true, cfg)
