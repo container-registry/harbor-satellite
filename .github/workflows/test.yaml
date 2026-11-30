@@ -212,6 +212,21 @@ jobs:
       - name: Test BYO Registry E2E
         run: task e2e-byo
 
+  e2e-peer-copy-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+
+      - name: Install Task
+        uses: arduino/setup-task@b91d5d2c96a56797b48ac0e89220bf64044611 # v2.0.0
+        with:
+          version: 3.x
+
+      - name: Test air-gapped peer copy
+        run: task e2e-peer-copy
+
   e2e-spiffe-join-token-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 30

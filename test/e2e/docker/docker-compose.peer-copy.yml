@@ -1,0 +1,50 @@
+services:
+  byo-registry:
+    image: registry:2
+    networks:
+      - harbor-e2e
+    healthcheck: &registry-healthcheck
+      test: ["CMD", "wget", "-q", "-O", "-", "http://localhost:5000/v2/"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  peer-copy-destination:
+    image: registry:2
+    networks:
+      - harbor-e2e
+    # Restarting the destination clears its content for each offline check.
+    tmpfs:
+      - /var/lib/registry
+    healthcheck: *registry-healthcheck
+
+  satellite-a:
+    image: satellite:e2e
+    networks:
+      - harbor-e2e
+    environment:
+      GROUND_CONTROL_URL: http://gc:8080
+      HARBOR_REGISTRY_URL: http://core:8080
+      TOKEN: "${PEER_COPY_TOKEN_A:-}"
+      BYO_REGISTRY: "true"
+      REGISTRY_URL: http://byo-registry:5000
+      USE_UNSECURE: "true"
+      CONFIG_DIR: /data
+
+  satellite-b:
+    image: satellite:e2e
+    networks:
+      - harbor-e2e
+    environment:
+      GROUND_CONTROL_URL: http://gc:8080
+      HARBOR_REGISTRY_URL: http://core:8080
+      TOKEN: "${PEER_COPY_TOKEN_B:-}"
+      BYO_REGISTRY: "true"
+      REGISTRY_URL: http://peer-copy-destination:5000
+      USE_UNSECURE: "true"
+      CONFIG_DIR: /data
+    volumes:
+      - peer-copy-state:/data
+
+volumes:
+  peer-copy-state:
