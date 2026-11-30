@@ -2,7 +2,10 @@ package server
 
 import (
 	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -16,6 +19,8 @@ import (
 	"github.com/container-registry/harbor-satellite/internal/shared/env"
 	auditlog "github.com/container-registry/harbor-satellite/internal/shared/logger"
 )
+
+const maxCachedImages = 1000
 
 type SatelliteSyncResponse struct {
 	Events []string `json:"events"`
@@ -609,9 +614,43 @@ func (s *Server) SyncSatellite(w http.ResponseWriter, r *http.Request) {
 		Events: make([]string, 0),
 	}
 	var req SatelliteStatusRequest
-	if err := DecodeRequestBody(r, &req); err != nil {
+	r.Body = http.MaxBytesReader(w, r.Body, 5*1024*1024)
+
+	dec := json.NewDecoder(r.Body)
+	err := dec.Decode(&req)
+	if err == nil {
+		var dummy struct{}
+		err = dec.Decode(&dummy)
+		if errors.Is(err, io.EOF) {
+			err = nil
+		} else if err == nil {
+			err = errors.New("request body must contain a single JSON object")
+		}
+	}
+
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			HandleAppError(w, &AppError{
+				Message: "sync payload exceeds 5MB limit",
+				Code:    http.StatusRequestEntityTooLarge,
+			})
+			return
+		}
 		log.Println(err)
-		HandleAppError(w, err)
+		HandleAppError(w, &AppError{
+			Message: "Invalid request body",
+			Code:    http.StatusBadRequest,
+		})
+		return
+	}
+
+	if len(req.CachedImages) > maxCachedImages {
+		log.Printf("Oversized heartbeat: %d cached images exceeds maximum of %d", len(req.CachedImages), maxCachedImages)
+		HandleAppError(w, &AppError{
+			Message: fmt.Sprintf("cached images array exceeds maximum allowed size of %d", maxCachedImages),
+			Code:    http.StatusRequestEntityTooLarge,
+		})
 		return
 	}
 
