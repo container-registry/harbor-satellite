@@ -129,7 +129,6 @@ func newReportingTestCM(t *testing.T, gcURL string) *config.ConfigManager {
 			HeartbeatInterval: "@every 30s",
 			UseUnsecure:       true,
 		},
-		ZotConfigRaw: json.RawMessage(`{}`),
 	}
 	cm, err := config.NewConfigManager(
 		filepath.Join(dir, "config.json"),
@@ -151,6 +150,8 @@ func TestExecute_CRIReporting(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&received))
 			w.WriteHeader(http.StatusOK)
+			_, err := w.Write([]byte("{}"))
+			require.NoError(t, err)
 		}))
 		defer srv.Close()
 
@@ -199,6 +200,8 @@ func TestExecute_CRIReporting(t *testing.T) {
 			callCount++
 			lastActivity = req.Activity
 			w.WriteHeader(http.StatusOK)
+			_, err := w.Write([]byte("{}"))
+			require.NoError(t, err)
 		}))
 		defer srv.Close()
 
@@ -228,6 +231,8 @@ func TestExecute_CRIReporting(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusOK)
+			_, err := w.Write([]byte("{}"))
+			require.NoError(t, err)
 		}))
 		defer srv.Close()
 
@@ -255,4 +260,42 @@ func TestExecute_CRIReporting(t *testing.T) {
 		require.Nil(t, p.pendingCRI)
 		p.mu.Unlock()
 	})
+}
+
+func TestExecute_PostsHeartbeatToSatellitesSync(t *testing.T) {
+	tests := []struct {
+		name    string
+		baseURL func(serverURL string) string
+	}{
+		{
+			name:    "url without trailing slash",
+			baseURL: func(serverURL string) string { return serverURL },
+		},
+		{
+			name:    "url with trailing slash",
+			baseURL: func(serverURL string) string { return serverURL + "/" },
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var gotPath string
+			var gotMethod string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotMethod = r.Method
+				gotPath = r.URL.Path
+				w.WriteHeader(http.StatusOK)
+				_, err := w.Write([]byte(`{"events":[]}`))
+				require.NoError(t, err)
+			}))
+			defer srv.Close()
+
+			cm := newReportingTestCM(t, tt.baseURL(srv.URL))
+			p := &StatusReportingProcess{name: "test", mu: &sync.Mutex{}, cm: cm}
+
+			require.NoError(t, p.Execute(testContext()))
+			require.Equal(t, http.MethodPost, gotMethod)
+			require.Equal(t, "/satellites/sync", gotPath)
+		})
+	}
 }

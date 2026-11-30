@@ -1,12 +1,209 @@
 package state
 
 import (
+	"context"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
+	"github.com/container-registry/harbor-satellite/internal/satellite/store"
+	"github.com/container-registry/harbor-satellite/pkg/config"
+	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
+	"oras.land/oras-go/v2/errdef"
 )
+
+func TestSetupReplicationSelectsStore(t *testing.T) {
+	newManager := func(t *testing.T, byo bool) *config.ConfigManager {
+		t.Helper()
+		dir := t.TempDir()
+		cm, err := config.NewConfigManager(
+			filepath.Join(dir, "config.json"),
+			filepath.Join(dir, "prev.json"),
+			"token",
+			"http://gc:8080",
+			false,
+			&config.Config{
+				StateConfig: config.StateConfig{
+					RegistryCredentials: config.RegistryCredentials{
+						URL:      "http://source.example.com",
+						Username: "source-user",
+						Password: "source-password",
+					},
+					StateURL: "http://source.example.com/satellite/state:latest",
+				},
+				AppConfig: config.AppConfig{
+					BringOwnRegistry: byo,
+					UseUnsecure:      true,
+					LocalRegistryCredentials: config.RegistryCredentials{
+						URL:      "http://destination.example.com",
+						Username: "destination-user",
+						Password: "destination-password",
+					},
+				},
+			},
+		)
+		require.NoError(t, err)
+		return cm
+	}
+
+	t.Run("enabled peers wrap the local store", func(t *testing.T) {
+		cm := newManager(t, false)
+		cm.With(func(cfg *config.Config) {
+			cfg.AppConfig.PeerDistribution = config.PeerDistributionConfig{
+				Enabled:      true,
+				ReachoutSats: "global",
+				StaticPeers: []config.PeerDescriptor{{
+					ID:  "sat-a",
+					URL: "http://127.0.0.1:8585",
+				}},
+			}
+		})
+		process := &FetchAndReplicateStateProcess{cm: cm, storeRoot: t.TempDir()}
+
+		storage, _, _, _, _, _, _, _, err := process.setupReplication()
+		require.NoError(t, err)
+		require.IsType(t, &store.PeerFillingStore{}, storage)
+	})
+
+	t.Run("default uses local OCI store", func(t *testing.T) {
+		root := t.TempDir()
+		process := &FetchAndReplicateStateProcess{cm: newManager(t, false), storeRoot: root}
+
+		storage, source, _, _, _, destination, _, _, err := process.setupReplication()
+		require.NoError(t, err)
+		require.IsType(t, &store.OCIStore{}, storage)
+		require.IsType(t, &store.RegistryStore{}, source)
+		require.Equal(t, root, destination)
+	})
+
+	t.Run("default reuses injected local OCI store", func(t *testing.T) {
+		root := t.TempDir()
+		shared, err := store.NewOCIStore(root)
+		require.NoError(t, err)
+		remote, err := store.NewRegistryStore(store.RegistryOptions{Endpoint: "source.example.com"})
+		require.NoError(t, err)
+		process := &FetchAndReplicateStateProcess{cm: newManager(t, false), storeRoot: root}
+		process.SetStores(shared, remote)
+
+		storage, source, _, _, _, destination, _, _, err := process.setupReplication()
+		require.NoError(t, err)
+		require.Same(t, shared, storage)
+		require.Same(t, remote, source)
+		require.Equal(t, root, destination)
+	})
+
+	t.Run("BYO uses remote registry store", func(t *testing.T) {
+		process := &FetchAndReplicateStateProcess{cm: newManager(t, true), storeRoot: t.TempDir()}
+
+		storage, source, _, _, _, destination, _, _, err := process.setupReplication()
+		require.NoError(t, err)
+		require.IsType(t, &store.RegistryStore{}, storage)
+		require.IsType(t, &store.RegistryStore{}, source)
+		require.Equal(t, "destination.example.com", destination)
+	})
+
+	t.Run("BYO reuses injected stores", func(t *testing.T) {
+		root := t.TempDir()
+		shared, err := store.NewOCIStore(root)
+		require.NoError(t, err)
+		remote, err := store.NewRegistryStore(store.RegistryOptions{Endpoint: "source.example.com"})
+		require.NoError(t, err)
+		process := &FetchAndReplicateStateProcess{cm: newManager(t, true), storeRoot: root}
+		process.SetStores(shared, remote)
+
+		storage, source, _, _, _, _, _, _, err := process.setupReplication()
+		require.NoError(t, err)
+		require.Same(t, shared, storage)
+		require.Same(t, remote, source)
+	})
+
+	plainRegistry := httptest.NewServer(registry.New())
+	t.Cleanup(plainRegistry.Close)
+	secureRegistry := httptest.NewTLSServer(registry.New())
+	t.Cleanup(secureRegistry.Close)
+	for _, scenario := range []struct {
+		name, sourceURL, destinationURL string
+	}{
+		{"HTTP source and HTTPS destination", plainRegistry.URL, secureRegistry.URL},
+		{"HTTPS source and HTTP destination", secureRegistry.URL, plainRegistry.URL},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			cm := newManager(t, true)
+			cm.With(
+				config.SetUseUnsecure(false),
+				config.SetStateAuth("source-user", "source-password", config.URL(scenario.sourceURL)),
+				config.SetLocalRegistryURL(scenario.destinationURL),
+				func(cfg *config.Config) { cfg.AppConfig.TLS.SkipVerify = true },
+			)
+			process := &FetchAndReplicateStateProcess{cm: cm, storeRoot: t.TempDir()}
+			destination, source, _, _, _, _, _, _, err := process.setupReplication()
+			require.NoError(t, err)
+			artifact := store.Artifact{Name: "team/app", Tag: "missing"}
+			for _, contentStore := range []store.Store{source, destination} {
+				_, err := contentStore.Pull(context.Background(), artifact, store.PullResourceManifest)
+				require.ErrorIs(t, err, errdef.ErrNotFound, "request should reach the registry using its own transport")
+			}
+		})
+	}
+}
+
+func TestPeerStoreTransportFollowsPeerURL(t *testing.T) {
+	plain := httptest.NewServer(registry.New())
+	t.Cleanup(plain.Close)
+	secure := httptest.NewTLSServer(registry.New())
+	t.Cleanup(secure.Close)
+
+	artifact := store.Artifact{Name: "team/app", Tag: "missing"}
+	pull := func(t *testing.T, peerURL string, skipVerify bool) {
+		t.Helper()
+		dir := t.TempDir()
+		cm, err := config.NewConfigManager(
+			filepath.Join(dir, "config.json"),
+			filepath.Join(dir, "prev.json"),
+			"token",
+			"http://gc:8080",
+			false,
+			&config.Config{
+				StateConfig: config.StateConfig{
+					RegistryCredentials: config.RegistryCredentials{
+						URL:      "https://source.example.com",
+						Username: "source-user",
+						Password: "source-password",
+					},
+					StateURL: "https://source.example.com/satellite/state:latest",
+				},
+				AppConfig: config.AppConfig{UseUnsecure: true},
+			},
+		)
+		require.NoError(t, err)
+		cm.With(func(cfg *config.Config) {
+			cfg.AppConfig.PeerDistribution = config.PeerDistributionConfig{
+				Enabled:      true,
+				ReachoutSats: "global",
+				StaticPeers: []config.PeerDescriptor{{
+					ID:  "sat-a",
+					URL: config.URL(peerURL),
+					TLS: config.TLSConfig{SkipVerify: skipVerify},
+				}},
+			}
+		})
+
+		process := &FetchAndReplicateStateProcess{cm: cm, storeRoot: t.TempDir()}
+		peerStores := process.peerStores()
+		require.Len(t, peerStores, 1)
+		_, err = peerStores[0].Pull(context.Background(), artifact, store.PullResourceManifest)
+		require.ErrorIs(t, err, errdef.ErrNotFound)
+	}
+
+	t.Run("https peer stays on TLS when use_unsecure is set", func(t *testing.T) {
+		pull(t, secure.URL, true)
+	})
+	t.Run("http peer stays on plain HTTP", func(t *testing.T) {
+		pull(t, plain.URL, false)
+	})
+}
 
 func TestCanExecute(t *testing.T) {
 	process := &FetchAndReplicateStateProcess{name: "test"}
@@ -14,7 +211,7 @@ func TestCanExecute(t *testing.T) {
 	tests := []struct {
 		name              string
 		satelliteStateURL string
-		remoteURL         string
+		destination       string
 		srcURL            string
 		srcUsername       string
 		srcPassword       string
@@ -24,7 +221,7 @@ func TestCanExecute(t *testing.T) {
 		{
 			name:              "all fields present",
 			satelliteStateURL: "https://registry.example.com/state",
-			remoteURL:         "https://remote.example.com",
+			destination:       "https://remote.example.com",
 			srcURL:            "https://source.example.com",
 			srcUsername:       "user",
 			srcPassword:       "pass",
@@ -34,7 +231,7 @@ func TestCanExecute(t *testing.T) {
 		{
 			name:              "missing satelliteStateURL",
 			satelliteStateURL: "",
-			remoteURL:         "https://remote.example.com",
+			destination:       "https://remote.example.com",
 			srcURL:            "https://source.example.com",
 			srcUsername:       "user",
 			srcPassword:       "pass",
@@ -42,19 +239,19 @@ func TestCanExecute(t *testing.T) {
 			expectMsgContains: "satelliteState is empty",
 		},
 		{
-			name:              "missing remoteURL",
+			name:              "missing destination",
 			satelliteStateURL: "https://registry.example.com/state",
-			remoteURL:         "",
+			destination:       "",
 			srcURL:            "https://source.example.com",
 			srcUsername:       "user",
 			srcPassword:       "pass",
 			expectCanExecute:  false,
-			expectMsgContains: "remote registry URL is empty",
+			expectMsgContains: "store destination is empty",
 		},
 		{
 			name:              "missing srcUsername",
 			satelliteStateURL: "https://registry.example.com/state",
-			remoteURL:         "https://remote.example.com",
+			destination:       "https://remote.example.com",
 			srcURL:            "https://source.example.com",
 			srcUsername:       "",
 			srcPassword:       "pass",
@@ -64,7 +261,7 @@ func TestCanExecute(t *testing.T) {
 		{
 			name:              "missing srcPassword",
 			satelliteStateURL: "https://registry.example.com/state",
-			remoteURL:         "https://remote.example.com",
+			destination:       "https://remote.example.com",
 			srcURL:            "https://source.example.com",
 			srcUsername:       "user",
 			srcPassword:       "",
@@ -74,7 +271,7 @@ func TestCanExecute(t *testing.T) {
 		{
 			name:              "missing srcURL",
 			satelliteStateURL: "https://registry.example.com/state",
-			remoteURL:         "https://remote.example.com",
+			destination:       "https://remote.example.com",
 			srcURL:            "",
 			srcUsername:       "user",
 			srcPassword:       "pass",
@@ -84,7 +281,7 @@ func TestCanExecute(t *testing.T) {
 		{
 			name:              "multiple missing fields",
 			satelliteStateURL: "",
-			remoteURL:         "",
+			destination:       "",
 			srcURL:            "",
 			srcUsername:       "",
 			srcPassword:       "",
@@ -97,7 +294,7 @@ func TestCanExecute(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			canExecute, reason := process.CanExecute(
 				tt.satelliteStateURL,
-				tt.remoteURL,
+				tt.destination,
 				tt.srcURL,
 				tt.srcUsername,
 				tt.srcPassword,

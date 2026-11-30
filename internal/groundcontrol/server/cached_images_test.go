@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -45,6 +46,13 @@ func TestSyncHandler_WithCachedImages(t *testing.T) {
 	mock.ExpectQuery("SELECT .+ FROM satellites WHERE name").
 		WithArgs("edge-01").
 		WillReturnRows(satRows)
+
+	// Mock GetRobotAccBySatelliteID
+	robotRows := sqlmock.NewRows([]string{"id", "robot_name", "robot_secret_hash", "robot_id", "satellite_id", "robot_expiry", "created_at", "updated_at"}).
+		AddRow(1, "robot$satellite-edge-01", "hashed-secret", "100", 1, sql.NullTime{}, now, now)
+	mock.ExpectQuery("SELECT .+ FROM robot_accounts WHERE satellite_id").
+		WithArgs(int32(1)).
+		WillReturnRows(robotRows)
 
 	// Mock BatchInsertArtifacts
 	mock.ExpectExec("INSERT INTO artifacts").
@@ -103,6 +111,16 @@ func TestSyncHandler_WithCachedImages(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+// serverReceiveTime checks that reported_at comes from Ground Control's clock.
+type serverReceiveTime struct {
+	since time.Time
+}
+
+func (m serverReceiveTime) Match(value driver.Value) bool {
+	reportedAt, ok := value.(time.Time)
+	return ok && !reportedAt.Before(m.since) && !reportedAt.After(time.Now()) && reportedAt.Location() == time.UTC
+}
+
 func TestSyncHandler_NoCachedImages(t *testing.T) {
 	server, mock := newMockServer(t)
 
@@ -114,6 +132,13 @@ func TestSyncHandler_NoCachedImages(t *testing.T) {
 		WithArgs("edge-01").
 		WillReturnRows(satRows)
 
+	// Mock GetRobotAccBySatelliteID
+	robotRows := sqlmock.NewRows([]string{"id", "robot_name", "robot_secret_hash", "robot_id", "satellite_id", "robot_expiry", "created_at", "updated_at"}).
+		AddRow(1, "robot$satellite-edge-01", "hashed-secret", "100", 1, sql.NullTime{}, now, now)
+	mock.ExpectQuery("SELECT .+ FROM robot_accounts WHERE satellite_id").
+		WithArgs(int32(1)).
+		WillReturnRows(robotRows)
+
 	statusRows := sqlmock.NewRows([]string{
 		"id", "satellite_id", "activity", "latest_state_digest", "latest_config_digest",
 		"cpu_percent", "memory_used_bytes", "storage_used_bytes", "last_sync_duration_ms",
@@ -123,13 +148,16 @@ func TestSyncHandler_NoCachedImages(t *testing.T) {
 		sql.NullString{}, sql.NullInt64{}, sql.NullInt64{}, sql.NullInt64{},
 		sql.NullInt32{Int32: 0, Valid: true}, now, now, pq.Array([]int32(nil)),
 	)
-	mock.ExpectQuery("INSERT INTO satellite_status").WillReturnRows(statusRows)
+	mock.ExpectQuery("INSERT INTO satellite_status").
+		WithArgs(int32(1), "", nil, nil, "0.00", int64(0), int64(0), int64(0), int32(0),
+			serverReceiveTime{since: time.Now()}, pq.Array([]int32(nil))).
+		WillReturnRows(statusRows)
 
 	mock.ExpectExec("UPDATE satellites SET last_seen").WillReturnResult(sqlmock.NewResult(0, 1))
 
 	reqBody := SatelliteStatusRequest{
 		Name:               "edge-01",
-		RequestCreatedTime: now,
+		RequestCreatedTime: now.Add(24 * time.Hour),
 	}
 	body := mustMarshalJSON(t, reqBody)
 	req := httptest.NewRequest(http.MethodPost, "/satellites/sync", bytes.NewReader(body))
@@ -301,6 +329,13 @@ func TestSyncHandler_BatchInsertArtifactsFails(t *testing.T) {
 	mock.ExpectQuery("SELECT .+ FROM satellites WHERE name").
 		WithArgs("edge-01").
 		WillReturnRows(satRows)
+
+	// Mock GetRobotAccBySatelliteID
+	robotRows := sqlmock.NewRows([]string{"id", "robot_name", "robot_secret_hash", "robot_id", "satellite_id", "robot_expiry", "created_at", "updated_at"}).
+		AddRow(1, "robot$satellite-edge-01", "hashed-secret", "100", 1, sql.NullTime{}, now, now)
+	mock.ExpectQuery("SELECT .+ FROM robot_accounts WHERE satellite_id").
+		WithArgs(int32(1)).
+		WillReturnRows(robotRows)
 
 	mock.ExpectExec("INSERT INTO artifacts").
 		WithArgs(

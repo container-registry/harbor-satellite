@@ -2,21 +2,29 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
-	"github.com/container-registry/harbor-satellite/internal/env"
-	"github.com/container-registry/harbor-satellite/internal/logger"
 	"github.com/container-registry/harbor-satellite/internal/satellite"
 	runtime "github.com/container-registry/harbor-satellite/internal/satellite/container_runtime"
+	"github.com/container-registry/harbor-satellite/internal/satellite/events"
 	"github.com/container-registry/harbor-satellite/internal/satellite/hotreload"
-	"github.com/container-registry/harbor-satellite/internal/satellite/registry"
+	proxyhandler "github.com/container-registry/harbor-satellite/internal/satellite/proxy"
+	proxyimage "github.com/container-registry/harbor-satellite/internal/satellite/proxy/process/image"
+	"github.com/container-registry/harbor-satellite/internal/satellite/store"
 	"github.com/container-registry/harbor-satellite/internal/satellite/watcher"
-	"github.com/container-registry/harbor-satellite/internal/utils"
+	"github.com/container-registry/harbor-satellite/internal/shared/env"
+	"github.com/container-registry/harbor-satellite/internal/shared/logger"
+	"github.com/container-registry/harbor-satellite/internal/shared/utils"
 	"github.com/container-registry/harbor-satellite/pkg/config"
 
 	"github.com/joho/godotenv"
@@ -52,12 +60,16 @@ type SatelliteOptions struct {
 	RegistryUsername       string
 	RegistryPassword       string
 	ConfigDir              string
+	DesiredStateFile       string
 	RegistryDataDir        string
 	NoRegistryFallback     bool
 	FallbackOnly           bool
 	HarborRegistryURL      string
 	DirectDelivery         bool
 	ImageDir               string
+	ProxyMode              proxyhandler.Mode
+	ProxyPort              int
+	ProxyModeExplicit      bool
 }
 
 func main() {
@@ -78,12 +90,16 @@ func main() {
 		RegistryURL:            envCfg.RegistryURL,
 		RegistryUsername:       envCfg.RegistryUsername,
 		ConfigDir:              envCfg.ConfigDir,
+		DesiredStateFile:       envCfg.DesiredStateFile,
 		RegistryDataDir:        envCfg.RegistryDataDir,
 		NoRegistryFallback:     envCfg.NoRegistryFallback,
 		HarborRegistryURL:      envCfg.HarborRegistryURL,
 		DirectDelivery:         envCfg.DirectDelivery,
 		ImageDir:               envCfg.ImageDir,
+		ProxyMode:              envCfg.ProxyMode,
+		ProxyPort:              envCfg.ProxyPort,
 	}
+	_, opts.ProxyModeExplicit = os.LookupEnv("PROXY_MODE")
 	shutdownTimeout := envCfg.ShutdownTimeout
 
 	flag.StringVar(&opts.GroundControlURL, "ground-control-url", opts.GroundControlURL, "URL to ground control")
@@ -94,11 +110,12 @@ func main() {
 	flag.BoolVar(&opts.SPIFFEEnabled, "spiffe-enabled", opts.SPIFFEEnabled, "Enable SPIFFE/SPIRE authentication")
 	flag.StringVar(&opts.SPIFFEEndpointSocket, "spiffe-endpoint-socket", opts.SPIFFEEndpointSocket, "SPIFFE Workload API endpoint socket")
 	flag.StringVar(&opts.SPIFFEExpectedServerID, "spiffe-expected-server-id", opts.SPIFFEExpectedServerID, "Expected SPIFFE ID of Ground Control server")
-	flag.BoolVar(&opts.BYORegistry, "byo-registry", opts.BYORegistry, "Use external registry instead of embedded Zot")
+	flag.BoolVar(&opts.BYORegistry, "byo-registry", opts.BYORegistry, "Use an external registry as the replication store")
 	flag.StringVar(&opts.RegistryURL, "registry-url", opts.RegistryURL, "External registry URL")
 	flag.StringVar(&opts.RegistryUsername, "registry-username", opts.RegistryUsername, "External registry username")
 	flag.StringVar(&opts.RegistryPassword, "registry-password", "", "External registry password")
 	flag.StringVar(&opts.ConfigDir, "config-dir", opts.ConfigDir, "Configuration directory path (default: ~/.config/satellite)")
+	flag.StringVar(&opts.DesiredStateFile, "desired-state-file", opts.DesiredStateFile, "Bootstrap desired-state JSON used when state.json is empty (default: <config-dir>/desired-state.json)")
 	flag.StringVar(&opts.RegistryDataDir, "registry-data-dir", opts.RegistryDataDir, "Registry data directory (overrides default storage path derived from config-dir)")
 	flag.StringVar(&shutdownTimeout, "shutdown-timeout", shutdownTimeout, "Graceful shutdown timeout (e.g., '30s'). Defaults to SHUTDOWN_TIMEOUT env var or 30s")
 	flag.BoolVar(&opts.NoRegistryFallback, "no-registry-fallback", opts.NoRegistryFallback, "Disable all CRI registry fallback configuration")
@@ -106,13 +123,24 @@ func main() {
 	flag.StringVar(&opts.HarborRegistryURL, "harbor-registry-url", opts.HarborRegistryURL, "Override Harbor registry URL from Ground Control (e.g., http://10.0.0.1:8080)")
 	flag.BoolVar(&opts.DirectDelivery, "direct-delivery", opts.DirectDelivery, "[Experimental] Write image tarballs directly to k3s/RKE2 agent images directory")
 	flag.StringVar(&opts.ImageDir, "image-dir", opts.ImageDir, "Override image directory for direct delivery (auto-detected if empty)")
+	flag.Var(&opts.ProxyMode, "proxy-mode", "OCI proxy mode: proxy or replica")
+	flag.IntVar(&opts.ProxyPort, "proxy-port", opts.ProxyPort, "Local OCI registry proxy port")
 
 	flag.Parse()
+	flag.Visit(func(current *flag.Flag) {
+		if current.Name == "proxy-mode" {
+			opts.ProxyModeExplicit = true
+		}
+	})
 	if opts.Token == "" {
 		opts.Token = envCfg.Token
 	}
 	if opts.RegistryPassword == "" {
 		opts.RegistryPassword = envCfg.RegistryPassword
+	}
+	if err := validateSatelliteOptions(opts); err != nil {
+		fmt.Printf("Invalid arguments: %v\n", err)
+		os.Exit(1)
 	}
 
 	// Resolve config directory path
@@ -131,9 +159,18 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Override ZotStorageDir if --registry-data-dir flag or env var is set
+	// Override StoreDir if --registry-data-dir flag or env var is set.
 	if opts.RegistryDataDir != "" {
-		pathConfig.ZotStorageDir = opts.RegistryDataDir
+		pathConfig.StoreDir = opts.RegistryDataDir
+	}
+	if opts.DesiredStateFile != "" {
+		desiredStateFile := opts.DesiredStateFile
+		if !filepath.IsAbs(desiredStateFile) {
+			if abs, err := filepath.Abs(desiredStateFile); err == nil {
+				desiredStateFile = abs
+			}
+		}
+		pathConfig.DesiredStateFile = desiredStateFile
 	}
 
 	// For --fallback-only mode, relax token/gc-url requirements
@@ -164,6 +201,22 @@ func main() {
 		fmt.Printf("fatal: %v\n", err)
 		os.Exit(1)
 	}
+}
+
+func validateSatelliteOptions(opts SatelliteOptions) error {
+	if opts.FallbackOnly {
+		if opts.ProxyModeExplicit {
+			return errors.New("--proxy-mode cannot be combined with --fallback-only")
+		}
+		return nil
+	}
+	if !opts.ProxyMode.Valid() {
+		return fmt.Errorf("--proxy-mode must be %q or %q, got %q", proxyhandler.ModeProxy, proxyhandler.ModeReplica, opts.ProxyMode)
+	}
+	if opts.ProxyPort < 1 || opts.ProxyPort > 65535 {
+		return fmt.Errorf("--proxy-port must be between 1 and 65535, got %d", opts.ProxyPort)
+	}
+	return nil
 }
 
 // reconfigureAuditOnReload swaps the audit logger to match next when the audit
@@ -253,6 +306,9 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 	ctx, cancel := utils.SetupContext(context.Background())
 	defer cancel()
 	wg, ctx := errgroup.WithContext(ctx)
+	if opts.FallbackOnly && opts.GroundControlURL == "" {
+		opts.GroundControlURL = config.DefaultGroundControlURL
+	}
 
 	cm, warnings, err := config.InitConfigManager(opts.Token, opts.GroundControlURL, pathConfig.ConfigFile, pathConfig.PrevConfigFile, opts.JSONLogging, opts.UseUnsecure)
 	if err != nil {
@@ -293,33 +349,55 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 		}
 	}
 
-	// Update Zot config with storage path
-	zotConfigJSON, err := config.BuildZotConfigWithStoragePath(pathConfig.ZotStorageDir)
-	if err != nil {
-		return fmt.Errorf("build Zot config: %w", err)
+	if opts.FallbackOnly {
+		runFallbackOnly(cm, opts, resolveCRIAndApply)
+		return nil
 	}
-	cm.With(config.SetZotConfigRaw(json.RawMessage(zotConfigJSON)))
+
+	var (
+		proxyServer   *http.Server
+		proxyListener net.Listener
+		localStore    store.Store
+		remoteStore   store.Store
+	)
+	localStore, remoteStore, err = proxyStores(cm, pathConfig.StoreDir)
+	if err != nil {
+		return fmt.Errorf("initialize proxy stores: %w", err)
+	}
+
+	proxyLifecycleCtx, cancelProxy := context.WithCancel(context.Background())
+	defer cancelProxy()
+	pullHandler, err := proxyimage.NewPull(proxyLifecycleCtx, opts.ProxyMode, localStore, remoteStore)
+	if err != nil {
+		return fmt.Errorf("initialize OCI proxy pull handler: %w", err)
+	}
+	proxyAddress := net.JoinHostPort("127.0.0.1", strconv.Itoa(opts.ProxyPort))
+	proxyServer = &http.Server{
+		Addr:              proxyAddress,
+		Handler:           proxyhandler.New(pullHandler).Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       time.Minute,
+	}
+	proxyListener, err = net.Listen("tcp", proxyAddress)
+	if err != nil {
+		return fmt.Errorf("listen for OCI proxy on %s: %w", proxyAddress, err)
+	}
+	defer proxyServer.Close()
+
+	wg.Go(func() error {
+		err := proxyServer.Serve(proxyListener)
+		if err == nil || errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return fmt.Errorf("serve OCI proxy: %w", err)
+	})
 
 	// Resolve local registry endpoint for CRI mirror config
-	localRegistryEndpoint, err := resolveLocalRegistryEndpoint(cm)
-	if err != nil {
-		return fmt.Errorf("resolving local registry endpoint: %w", err)
-	}
+	localRegistryEndpoint := resolveLocalRegistryEndpoint(opts.ProxyMode, opts.ProxyPort)
 
 	// Resolve and apply CRI configs
 	criResults := resolveCRIAndApply(cm, opts.Mirrors, opts.NoRegistryFallback, localRegistryEndpoint)
-	for _, r := range criResults {
-		if r.Success {
-			fmt.Printf("CRI %s configured (backup: %s)\n", r.CRI, r.BackupPath)
-		} else {
-			fmt.Printf("warning: %s config error: %s\n", r.CRI, r.Error)
-		}
-	}
-
-	if opts.FallbackOnly {
-		fmt.Println("--fallback-only: CRI configs applied, exiting.")
-		return nil
-	}
+	reportCRIResults(criResults)
 
 	// Configure direct delivery if enabled (after fallback-only exit). This
 	// feature shipped in c2dbea8 (#356).
@@ -369,14 +447,10 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 		ctx,
 		cm,
 		log,
-		pathConfig.ZotTempConfig,
 		nil, // Will be set after scheduler creation
 	)
 
 	eventChan := make(chan struct{})
-
-	// Handle registry setup
-	wg.Go(func() error { return handleRegistrySetup(ctx, log, cm, pathConfig) })
 
 	// Watch for changes in the config file
 	wg.Go(func() error {
@@ -419,10 +493,17 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 		}
 	})
 
-	s := satellite.NewSatellite(cm, criResults, pathConfig.StateFile)
+	eventScheduler := events.NewEventScheduler(log)
+	s := satellite.NewSatellite(cm, criResults, pathConfig.StateFile, pathConfig.StoreDir, pathConfig.DesiredStateFile, eventScheduler)
+	s.SetStores(localStore, remoteStore)
+
 	err = s.Run(ctx)
 	if err != nil {
 		return fmt.Errorf("unable to start satellite: %w", err)
+	}
+
+	if proxyServer != nil {
+		log.Info().Str("address", proxyServer.Addr).Str("mode", opts.ProxyMode.String()).Msg("OCI registry proxy is listening")
 	}
 
 	for _, s := range s.GetSchedulers() {
@@ -431,10 +512,17 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 		}
 	}
 
-	return gracefulShutdown(ctx, log, s, wg, shutdownTimeout)
+	return gracefulShutdown(ctx, log, s, proxyServer, wg, shutdownTimeout)
 }
 
-func gracefulShutdown(ctx context.Context, log *zerolog.Logger, s *satellite.Satellite, wg *errgroup.Group, shutdownTimeout string) error {
+func gracefulShutdown(
+	ctx context.Context,
+	log *zerolog.Logger,
+	s *satellite.Satellite,
+	proxyServer *http.Server,
+	wg *errgroup.Group,
+	shutdownTimeout string,
+) error {
 	// Wait until context is cancelled
 	<-ctx.Done()
 
@@ -458,20 +546,29 @@ func gracefulShutdown(ctx context.Context, log *zerolog.Logger, s *satellite.Sat
 
 	// Wait for in-progress tasks and scheduler goroutines with timeout
 	log.Info().Msg("Waiting for in-progress replication tasks and scheduler goroutines to complete")
-	shutdownDone := make(chan struct{})
+	shutdownDone := make(chan error, 1)
 	go func() {
-		// Stop schedulers (blocks until scheduler goroutines complete)
-		s.Stop(shutdownCtx)
-		// Wait for errgroup tasks
-		err := wg.Wait()
-		if err != nil {
-			log.Error().Err(err).Msg("Error waiting for goroutines during shutdown")
+		var shutdownGroup errgroup.Group
+		shutdownGroup.Go(func() error {
+			s.Stop(shutdownCtx)
+			return nil
+		})
+		if proxyServer != nil {
+			shutdownGroup.Go(func() error {
+				if err := proxyServer.Shutdown(shutdownCtx); err != nil {
+					return fmt.Errorf("shut down OCI proxy: %w", err)
+				}
+				return nil
+			})
 		}
-		close(shutdownDone)
+
+		shutdownErr := shutdownGroup.Wait()
+		runtimeErr := wg.Wait()
+		shutdownDone <- errors.Join(shutdownErr, runtimeErr)
 	}()
 
 	select {
-	case <-shutdownDone:
+	case shutdownErr := <-shutdownDone:
 		// Persist state to disk before exit (reuses #228 SaveState logic)
 		log.Info().Msg("Persisting state to disk before exit")
 		if err := s.PersistState(); err != nil {
@@ -479,10 +576,13 @@ func gracefulShutdown(ctx context.Context, log *zerolog.Logger, s *satellite.Sat
 		} else {
 			log.Info().Msg("State persisted successfully")
 		}
+		if shutdownErr != nil {
+			return fmt.Errorf("runtime shutdown: %w", shutdownErr)
+		}
 		log.Info().Msg("Graceful shutdown completed successfully")
 	case <-shutdownCtx.Done():
 		log.Warn().Msg("Shutdown timeout exceeded, forcing exit")
-		return fmt.Errorf("graceful shutdown timeout exceeded")
+		return fmt.Errorf("graceful shutdown timeout exceeded: %w", shutdownCtx.Err())
 	}
 
 	return nil
@@ -492,6 +592,10 @@ func gracefulShutdown(ctx context.Context, log *zerolog.Logger, s *satellite.Sat
 // Priority: config file registry_fallback > --mirrors flag > --no-registry-fallback/env.
 func resolveCRIAndApply(cm *config.ConfigManager, mirrors mirrorFlags, noFallback bool, localRegistry string) []runtime.CRIConfigResult {
 	fbCfg := cm.GetRegistryFallbackConfig()
+	if strings.TrimSpace(localRegistry) == "" && (fbCfg.Enabled || len(mirrors) > 0) {
+		fmt.Println("warning: CRI registry configuration requires a reachable registry endpoint")
+		return nil
+	}
 
 	// Config file registry_fallback takes highest priority (from GC)
 	if fbCfg.Enabled {
@@ -522,46 +626,67 @@ func resolveCRIAndApply(cm *config.ConfigManager, mirrors mirrorFlags, noFallbac
 	return nil
 }
 
-func resolveLocalRegistryEndpoint(cm *config.ConfigManager) (string, error) {
-	if cm.GetOwnRegistry() {
-		return utils.FormatRegistryURL(cm.GetLocalRegistryURL()), nil
+func reportCRIResults(results []runtime.CRIConfigResult) {
+	for _, result := range results {
+		if result.Success {
+			fmt.Printf("CRI %s configured (backup: %s)\n", result.CRI, result.BackupPath)
+		} else {
+			fmt.Printf("warning: %s config error: %s\n", result.CRI, result.Error)
+		}
 	}
-	var data map[string]any
-	if err := json.Unmarshal(cm.GetRawZotConfig(), &data); err != nil {
-		return "", fmt.Errorf("unmarshalling zot config: %w", err)
-	}
-	httpData, ok := data["http"].(map[string]any)
-	if !ok {
-		return "", fmt.Errorf("missing 'http' section in zot config")
-	}
-	addr, addrOK := httpData["address"].(string)
-	port, portOK := httpData["port"].(string)
-	if !addrOK || !portOK || addr == "" || port == "" {
-		return "", fmt.Errorf("missing 'address' or 'port' in zot http config")
-	}
-	return addr + ":" + port, nil
 }
 
-func handleRegistrySetup(ctx context.Context, log *zerolog.Logger, cm *config.ConfigManager, pathConfig *config.PathConfig) error {
-	log.Debug().Msg("Setting up local registry")
+func runFallbackOnly(
+	cm *config.ConfigManager,
+	opts SatelliteOptions,
+	apply func(*config.ConfigManager, mirrorFlags, bool, string) []runtime.CRIConfigResult,
+) {
+	reportCRIResults(apply(cm, opts.Mirrors, opts.NoRegistryFallback, fallbackRegistryEndpoint(cm)))
+	fmt.Println("--fallback-only: CRI configs applied, exiting.")
+}
+
+func fallbackRegistryEndpoint(cm *config.ConfigManager) string {
+	if !cm.GetOwnRegistry() {
+		return ""
+	}
+	return cm.GetLocalRegistryURL()
+}
+
+func resolveLocalRegistryEndpoint(proxyMode proxyhandler.Mode, proxyPort int) string {
+	if !proxyMode.Valid() {
+		return ""
+	}
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(proxyPort))
+}
+
+func proxyStores(cm *config.ConfigManager, storeRoot string) (store.Store, store.Store, error) {
+	remoteStore, err := store.NewRegistryStoreWithOptions(func() (store.RegistryOptions, error) {
+		return store.ResolveSourceRegistry(cm)
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize Harbor registry store: %w", err)
+	}
 
 	if cm.GetOwnRegistry() {
-		log.Info().Msg("Configuring own registry")
-		if err := utils.HandleOwnRegistry(cm); err != nil {
-			log.Error().Err(err).Msg("Error handling own registry")
-			return err
+		localStore, err := store.NewRegistryStoreWithOptions(func() (store.RegistryOptions, error) {
+			credentials := cm.GetRemoteRegistryCredentials()
+			return store.RegistryOptions{
+				Endpoint:  utils.FormatRegistryURL(string(credentials.URL)),
+				Username:  credentials.Username,
+				Password:  credentials.Password,
+				PlainHTTP: cm.UseUnsecure() || strings.HasPrefix(strings.ToLower(string(credentials.URL)), "http://"),
+				TLS:       cm.GetTLSConfig(),
+			}, nil
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("initialize BYO registry store: %w", err)
 		}
-		log.Info().Msg("Own registry configured successfully")
-		return nil
+		return localStore, remoteStore, nil
 	}
 
-	log.Info().Msg("Launching default registry")
-
-	zm := registry.NewZotManager(log.With().Str("component", "zot manager").Logger(), cm.GetRawZotConfig(), pathConfig.ZotTempConfig)
-
-	if err := zm.HandleRegistrySetup(ctx); err != nil {
-		return fmt.Errorf("default registry setup failed: %w", err)
+	localStore, err := store.NewOCIStore(storeRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("initialize OCI layout store: %w", err)
 	}
-
-	return nil
+	return localStore, remoteStore, nil
 }

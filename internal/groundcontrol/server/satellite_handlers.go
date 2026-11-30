@@ -6,15 +6,20 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
-	"github.com/container-registry/harbor-satellite/internal/env"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/database"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/harbor"
-	auditlog "github.com/container-registry/harbor-satellite/internal/groundcontrol/logger"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/spiffe"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/utils"
+	"github.com/container-registry/harbor-satellite/internal/shared/env"
+	auditlog "github.com/container-registry/harbor-satellite/internal/shared/logger"
 )
+
+type SatelliteSyncResponse struct {
+	Events []string `json:"events"`
+}
 
 func (s *Server) RegisterSatellite(w http.ResponseWriter, r *http.Request) {
 	if s.spiffeProvider != nil || s.spireClient != nil {
@@ -96,13 +101,13 @@ func (s *Server) RegisterSatellite(w http.ResponseWriter, r *http.Request) {
 			}
 			if err := tx.Rollback(); err != nil {
 				log.Printf("Error: Failed to rollback transaction: %v", err)
-				HandleAppError(w, &AppError{
-					Message: "Error: Failed to rollback transaction",
-					Code:    http.StatusInternalServerError,
-				})
 			}
 		}
 	}()
+	if err := lockGroupMembership(r.Context(), tx); err != nil {
+		HandleAppError(w, err)
+		return
+	}
 
 	// Create satellite
 	satellite, err := q.CreateSatellite(r.Context(), req.Name)
@@ -159,7 +164,7 @@ func (s *Server) RegisterSatellite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := assignPermissionsToRobot(r.Context(), q, req.Groups, rbt.ID); err != nil {
+	if err := assignPermissionsToRobot(r.Context(), q, s.groupSync, req.Groups, rbt.ID); err != nil {
 		log.Println("Error assigning permissions to robot:", err)
 		HandleAppError(w, err)
 		return
@@ -601,6 +606,9 @@ func (s *Server) ListSatellites(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) SyncSatellite(w http.ResponseWriter, r *http.Request) {
 	reportedAt := time.Now().UTC()
+	resp := SatelliteSyncResponse{
+		Events: make([]string, 0),
+	}
 	var req SatelliteStatusRequest
 	if err := DecodeRequestBody(r, &req); err != nil {
 		log.Println(err)
@@ -631,6 +639,32 @@ func (s *Server) SyncSatellite(w http.ResponseWriter, r *http.Request) {
 		log.Printf("Invalid heartbeat interval %q: %v", req.StateReportInterval, err)
 		HandleAppError(w, &AppError{Message: "invalid heartbeat interval format", Code: http.StatusBadRequest})
 		return
+	}
+
+	robotAcc, err := s.dbQueries.GetRobotAccBySatelliteID(r.Context(), sat.ID)
+	if err != nil {
+		log.Printf("Failed to find robot account for satellite : %s", satelliteName)
+		HandleAppError(w, &AppError{
+			Message: "Failed to find robot account",
+			Code:    http.StatusForbidden,
+		})
+		return
+	}
+
+	if robotAcc.RobotExpiry.Valid {
+		duration, err := time.ParseDuration(strings.TrimPrefix(normalizedInterval, "@every "))
+		if err != nil {
+			log.Printf("Invalid heartbeat interval %q: %v", req.StateReportInterval, err)
+			HandleAppError(w, &AppError{Message: "invalid heartbeat interval format", Code: http.StatusBadRequest})
+			return
+		}
+
+		// Basically checks whether the robot expires before the 2nd state sync from now
+		// or not
+		future := time.Now().Add(duration).Add(duration)
+		if robotAcc.RobotExpiry.Time.Before(future) {
+			resp.Events = append(resp.Events, "refresh_credentials")
+		}
 	}
 
 	var artifactIDs []int32
@@ -695,7 +729,7 @@ func (s *Server) SyncSatellite(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.WriteHeader(http.StatusOK)
+	WriteJSONResponse(w, http.StatusOK, resp)
 }
 
 func (s *Server) GetSatelliteStatus(w http.ResponseWriter, r *http.Request, satelliteName string) {
@@ -860,16 +894,7 @@ func ensureSatelliteConfig(r *http.Request, q *database.Queries, satellite datab
     "log_level": "info",
     "state_replication_interval": "@every 00h00m30s",
     "register_satellite_interval": "@every 00h00m05s",
-    "heartbeat_interval": "@every 00h00m30s",
-    "local_registry": {
-      "url": "http://127.0.0.1:8585"
-    }
-  },
-  "zot_config": {
-    "distSpecVersion": "1.1.0",
-    "storage": { "rootDirectory": "./zot" },
-    "http": { "address": "0.0.0.0", "port": "8585" },
-    "log": { "level": "info" }
+    "heartbeat_interval": "@every 00h00m30s"
   }
 }`)
 		defaultConfig, err = q.CreateConfig(r.Context(), database.CreateConfigParams{
@@ -979,10 +1004,6 @@ func (s *Server) DeleteSatellite(w http.ResponseWriter, r *http.Request, satelli
 		if !committed {
 			if err := tx.Rollback(); err != nil {
 				log.Printf("Error: Failed to rollback transaction: %v", err)
-				HandleAppError(w, &AppError{
-					Message: "Error: Failed to rollback transaction",
-					Code:    http.StatusInternalServerError,
-				})
 			}
 		}
 	}()
@@ -1091,51 +1112,6 @@ func (s *Server) AddSatelliteToGroup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Get satellite by name
-	sat, err := s.dbQueries.GetSatelliteByName(r.Context(), req.Satellite)
-	if err != nil {
-		log.Printf("Error: Satellite Not Found: %v", err)
-		err := &AppError{
-			Message: "Error: Satellite Not Found",
-			Code:    http.StatusBadRequest,
-		}
-		HandleAppError(w, err)
-		return
-	}
-
-	// Get group by name
-	grp, err := s.dbQueries.GetGroupByName(r.Context(), req.Group)
-	if err != nil {
-		log.Printf("Error: Group Not Found: %v", err)
-		err := &AppError{
-			Message: "Error: Group Not Found",
-			Code:    http.StatusBadRequest,
-		}
-		HandleAppError(w, err)
-		return
-	}
-
-	// Check if satellite is already in the group
-	alreadyInGroup, err := s.dbQueries.CheckSatelliteInGroup(r.Context(), database.CheckSatelliteInGroupParams{
-		SatelliteID: sat.ID,
-		GroupID:     grp.ID,
-	})
-	if err != nil {
-		log.Printf("Error: Failed to check satellite in group %v", err)
-		err := &AppError{
-			Message: "Error: Failed to check satellite in group",
-			Code:    http.StatusInternalServerError,
-		}
-		HandleAppError(w, err)
-		return
-	}
-
-	if alreadyInGroup {
-		log.Printf("Satellite %s is already in group %s, no changes needed", req.Satellite, req.Group)
-		WriteJSONResponse(w, http.StatusOK, map[string]string{"message": "Satellite is already in the group"})
-		return
-	}
-
 	// Start a transaction
 	tx, err := s.db.BeginTx(r.Context(), nil)
 	if err != nil {
@@ -1156,13 +1132,59 @@ func (s *Server) AddSatelliteToGroup(w http.ResponseWriter, r *http.Request) {
 		if !committed {
 			if err := tx.Rollback(); err != nil {
 				log.Printf("Error: Failed to rollback transaction: %v", err)
-				HandleAppError(w, &AppError{
-					Message: "Error: Failed to rollback transaction",
-					Code:    http.StatusInternalServerError,
-				})
 			}
 		}
 	}()
+
+	if err := lockGroupMembership(r.Context(), tx); err != nil {
+		HandleAppError(w, err)
+		return
+	}
+
+	// Get satellite by name
+	sat, err := q.GetSatelliteByName(r.Context(), req.Satellite)
+	if err != nil {
+		log.Printf("Error: Satellite Not Found: %v", err)
+		err := &AppError{
+			Message: "Error: Satellite Not Found",
+			Code:    http.StatusBadRequest,
+		}
+		HandleAppError(w, err)
+		return
+	}
+
+	// Get group by name
+	grp, err := q.GetGroupByName(r.Context(), req.Group)
+	if err != nil {
+		log.Printf("Error: Group Not Found: %v", err)
+		err := &AppError{
+			Message: "Error: Group Not Found",
+			Code:    http.StatusBadRequest,
+		}
+		HandleAppError(w, err)
+		return
+	}
+
+	// Check if satellite is already in the group
+	alreadyInGroup, err := q.CheckSatelliteInGroup(r.Context(), database.CheckSatelliteInGroupParams{
+		SatelliteID: sat.ID,
+		GroupID:     grp.ID,
+	})
+	if err != nil {
+		log.Printf("Error: Failed to check satellite in group %v", err)
+		err := &AppError{
+			Message: "Error: Failed to check satellite in group",
+			Code:    http.StatusInternalServerError,
+		}
+		HandleAppError(w, err)
+		return
+	}
+
+	if alreadyInGroup {
+		log.Printf("Satellite %s is already in group %s, no changes needed", req.Satellite, req.Group)
+		WriteJSONResponse(w, http.StatusOK, map[string]string{"message": "Satellite is already in the group"})
+		return
+	}
 
 	// Add satellite to group
 	params := database.AddSatelliteToGroupParams{
@@ -1197,7 +1219,7 @@ func (s *Server) AddSatelliteToGroup(w http.ResponseWriter, r *http.Request) {
 	var groupStates []string
 
 	for _, group := range groupList {
-		grp, err := s.dbQueries.GetGroupByID(r.Context(), group.GroupID)
+		grp, err := q.GetGroupByID(r.Context(), group.GroupID)
 		if err != nil {
 			log.Printf("Error: Failed to get group by ID %d: %v", group.GroupID, err)
 			err := &AppError{
@@ -1211,7 +1233,7 @@ func (s *Server) AddSatelliteToGroup(w http.ResponseWriter, r *http.Request) {
 		groupStates = append(groupStates, utils.AssembleGroupState(grp.GroupName))
 	}
 
-	configObject, err := fetchSatelliteConfig(r.Context(), s.dbQueries, sat.ID)
+	configObject, err := fetchSatelliteConfig(r.Context(), q, sat.ID)
 	if err != nil {
 		log.Printf("Error: Failed to fetch Satellite config: %v", err)
 		HandleAppError(w, err)
@@ -1219,7 +1241,7 @@ func (s *Server) AddSatelliteToGroup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Get robot account permissions
-	robotAcc, err := s.dbQueries.GetRobotAccBySatelliteID(r.Context(), sat.ID)
+	robotAcc, err := q.GetRobotAccBySatelliteID(r.Context(), sat.ID)
 	if err != nil {
 		log.Printf("Error: Failed to get robot account for satellite: %v", err)
 		err := &AppError{
@@ -1292,13 +1314,14 @@ func (s *Server) RemoveSatelliteFromGroup(w http.ResponseWriter, r *http.Request
 		if !committed {
 			if err := tx.Rollback(); err != nil {
 				log.Printf("Error: Failed to rollback transaction: %v", err)
-				HandleAppError(w, &AppError{
-					Message: "Error: Failed to rollback transaction",
-					Code:    http.StatusInternalServerError,
-				})
 			}
 		}
 	}()
+
+	if err := lockGroupMembership(r.Context(), tx); err != nil {
+		HandleAppError(w, err)
+		return
+	}
 
 	sat, err := q.GetSatelliteByName(r.Context(), satelliteName)
 	if err != nil {

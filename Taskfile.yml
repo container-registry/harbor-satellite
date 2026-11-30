@@ -1,15 +1,11 @@
 version: "3"
 
 vars:
-  GO_VERSION: "1.26.5"
-  GOLANGCILINT_VERSION: "v2.12.2"
   GOVULNCHECK_VERSION: "v1.1.4"
-  GORELEASER_VERSION: "v2.9.0"
-  GO_SWAGGER_VERSION: "v0.35.0"
   OAPI_CODEGEN_VERSION: "de2d8b2b0afb287198554eb305bb0d2687d26a85"
   OAPI_CODEGEN_RELEASE_VERSION: "v2.8.0"
-  PLATFORMS_LINUX: "amd64 arm64 ppc64le s390x riscv64"
-  PLATFORMS_DARWIN: "amd64 arm64"
+  # Matches the version recorded in internal/groundcontrol/database.
+  SQLC_VERSION: "v1.31.1"
   VULN_FILTER: "GO-2025-3409|GO-2024-2979"
   BIN_DIR: "{{.ROOT_DIR}}/bin"
 
@@ -37,7 +33,7 @@ tasks:
       - task --list
 
   build:
-    desc: Build the satellite, Ground Control server, and Ground Control CLI
+    desc: Build Satellite and Ground Control
     aliases: [b]
     cmds:
       - task: _build:dev
@@ -73,48 +69,29 @@ tasks:
     cmds:
       - task: _lint:vulnerability-check-report
 
-  swagger:install:
-    desc: Install pinned go-swagger binary
-    env:
-      GOBIN: "{{.BIN_DIR}}"
-    cmds:
-      - mkdir -p {{.BIN_DIR}}
-      - go install github.com/go-swagger/go-swagger/cmd/swagger@{{.GO_SWAGGER_VERSION}}
-    status:
-      - test -x {{.BIN_DIR}}/swagger
-      - "{{.BIN_DIR}}/swagger version | grep -q '{{.GO_SWAGGER_VERSION}}'"
-
-  swagger:generate:
-    desc: Generate Ground Control OpenAPI specs
-    dir: "{{.ROOT_DIR}}/ground-control"
-    cmds:
-      - task: swagger:install
-      - "{{.BIN_DIR}}/swagger generate spec -i meta.yml -o swagger.yml"
-      - "{{.BIN_DIR}}/swagger flatten --format yaml --with-flatten=remove-unused -o swagger-flatten.yml swagger.yml"
-    sources:
-      - meta.yml
-      - "**/*.go"
-    generates:
-      - swagger.yml
-      - swagger-flatten.yml
-
-  generate:ground-control:
+  generate:groundcontrol:
     desc: Generate Ground Control OpenAPI server and client code
-    aliases: [gen:gc]
+    aliases: [gen:groundcontrol]
     cmds:
-      - task: _gen:ground-control
+      - task: _gen:groundcontrol
 
-  generate:ground-control-server:
+  generate:groundcontrol-database:
+    desc: Generate Ground Control database code
+    aliases: [gen:groundcontrol-database]
+    cmds:
+      - task: _gen:groundcontrol-database
+
+  generate:groundcontrol-server:
     desc: Generate Ground Control OpenAPI server code
-    aliases: [gen:gc-server]
+    aliases: [gen:groundcontrol-server]
     cmds:
-      - task: _gen:ground-control-server
+      - task: _gen:groundcontrol-server
 
-  generate:ground-control-client:
+  generate:groundcontrol-client:
     desc: Generate Ground Control OpenAPI client code
-    aliases: [gen:gc-client]
+    aliases: [gen:groundcontrol-client]
     cmds:
-      - task: _gen:ground-control-client
+      - task: _gen:groundcontrol-client
 
   e2e:
     desc: Run all E2E tests
@@ -152,7 +129,7 @@ tasks:
     desc: "Publish both components to registry"
     aliases: [p]
     vars:
-      TAG: '{{.TAG | default "dev"}}'
+      TAG: '{{.TAG | default .Env.TAG | default "dev"}}'
       PLATFORMS: "{{.PLATFORMS}}"
     cmds:
       - task: _publish:both
@@ -164,7 +141,9 @@ tasks:
   publish-and-sign:
     desc: Build, push, and sign both components
     vars:
-      TAG: '{{.TAG | default "dev"}}'
+      TAG: '{{.TAG | default .Env.TAG | default "dev"}}'
+      REGISTRY: "{{.REGISTRY | default .Env.REGISTRY}}"
+      PROJECT_NAME: "{{.PROJECT_NAME | default .Env.PROJECT_NAME}}"
     cmds:
       - task: _publish:image-and-sign
         vars:
@@ -176,7 +155,7 @@ tasks:
         vars:
           REGISTRY: "{{.REGISTRY}}"
           PROJECT_NAME: "{{.PROJECT_NAME}}"
-          COMPONENT: ground-control
+          COMPONENT: groundcontrol
           IMAGE_TAGS: "{{.TAG}}"
 
   release:
@@ -197,8 +176,9 @@ tasks:
       - rm -f golangci-lint.report vulnerability-check.report
       - echo "Stopping containers..."
       - docker compose -f test/e2e/docker/docker-compose.yml down -v --remove-orphans 2>/dev/null || true
-      - docker compose -f test/e2e/docker/spiffe/docker-compose.spiffe.yml down -v --remove-orphans 2>/dev/null || true
-      - docker compose -f docker-compose.yml down -v --remove-orphans 2>/dev/null || true
+      - docker compose -f test/e2e/docker/docker-compose.spiffe.yml down -v --remove-orphans 2>/dev/null || true
+      - HARBOR_URL="${HARBOR_URL:-unused}" docker compose -f docker-compose.yml --profile satellite down -v --remove-orphans 2>/dev/null || true
+      - docker compose -f docker-compose.byo.yml down -v --remove-orphans 2>/dev/null || true
       - docker rm -f satellite satellite-byo byo-registry gc 2>/dev/null || true
       - echo "Removing e2e images..."
       - docker rmi -f gc:e2e satellite:e2e 2>/dev/null || true
@@ -208,10 +188,10 @@ tasks:
   byo-up:
     desc: Start satellite with BYO registry (registry:2 sidecar)
     cmds:
-      - docker compose -f docker-compose.yml -f docker-compose.override.byo.yml up -d
-      - docker compose -f docker-compose.yml -f docker-compose.override.byo.yml ps
+      - docker compose -f docker-compose.byo.yml up -d
+      - docker compose -f docker-compose.byo.yml ps
 
   byo-down:
     desc: Stop satellite BYO registry setup
     cmds:
-      - docker compose -f docker-compose.yml down -v
+      - docker compose -f docker-compose.byo.yml down -v
