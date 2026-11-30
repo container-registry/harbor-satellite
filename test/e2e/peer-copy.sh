@@ -106,8 +106,8 @@ reset_destination() {
 }
 
 has_saved_state() {
-    compose exec -T satellite-b sh -ec \
-        'grep -Fq "$1" state.json && grep -Fq "peer-copy-site" config.json' sh "$source_digest" 2>/dev/null
+    compose exec -T satellite-b grep -Fq "$source_digest" state.json 2>/dev/null &&
+        compose exec -T satellite-b grep -Fq 'peer-copy-site' config.json 2>/dev/null
 }
 
 offline_attempt_failed() {
