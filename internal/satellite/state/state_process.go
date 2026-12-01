@@ -852,10 +852,14 @@ func (f *FetchAndReplicateStateProcess) setupReplication() (
 		if f.localStore != nil {
 			replicator = f.localStore
 		} else {
-			replicator, err = store.NewOCIStore(f.storeRoot)
+			ociStore, err := store.NewOCIStore(f.storeRoot)
 			if err != nil {
 				return nil, nil, "", "", "", "", false, "", err
 			}
+			// The store holds a layout lock for its lifetime, so keep it and
+			// reuse it on the next replication tick instead of opening it again.
+			f.localStore = ociStore
+			replicator = ociStore
 		}
 	}
 
