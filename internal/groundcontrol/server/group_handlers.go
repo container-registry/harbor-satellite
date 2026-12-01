@@ -58,6 +58,13 @@ func (s *Server) SyncGroup(w http.ResponseWriter, r *http.Request) {
 	// out of the remote Harbor round-trip.
 	projects := getProjectNames(req.Artifacts)
 	for _, project := range projects {
+		// The reserved "satellite" project is created by the
+		// CreateSatelliteProject branch below when missing, so skip it
+		// here to let a fresh Harbor install bootstrap with a
+		// satellite/alpine reference instead of returning 400.
+		if project == "satellite" {
+			continue
+		}
 		exists, err := s.groupSync.ProjectExists(r.Context(), project)
 		if err != nil {
 			log.Printf("Error checking Harbor project %q: %v", project, err)

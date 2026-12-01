@@ -102,6 +102,58 @@ func TestSyncGroupRejectsMissingHarborProject(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+func TestSyncGroupSkipsReservedSatelliteProjectInValidation(t *testing.T) {
+	// The reserved "satellite" project is created later by
+	// CreateSatelliteProject when Harbor reports it missing, so the
+	// validation loop must skip it. Otherwise a group referencing e.g.
+	// satellite/alpine returns 400 on a fresh Harbor instead of reaching
+	// the create-or-find branch that provisions it.
+	server, mock := newMockServer(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	group := syncGroupRow{id: 1, name: "edge-a", projects: []string{"satellite", "store-a"}}
+
+	fake := &fakeGroupSync{projectExists: func(_ context.Context, name string) (bool, error) {
+		// Fresh Harbor: satellite does not exist yet, store-a does.
+		return name == "store-a", nil
+	}}
+	server.groupSync = fake
+
+	mock.ExpectBegin()
+	mock.ExpectExec("pg_advisory_xact_lock").WithArgs(membershipLockID).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("INSERT INTO groups").WillReturnRows(groupRows(now, group))
+	mock.ExpectQuery("WHERE group_id").WithArgs(group.id).
+		WillReturnRows(sqlmock.NewRows([]string{"satellite_id", "group_id"}).AddRow(7, group.id))
+	mock.ExpectQuery("FROM robot_accounts").
+		WithArgs(int32(7)).
+		WillReturnRows(sqlmock.NewRows([]string{
+			"id", "robot_name", "robot_secret_hash", "robot_id", "satellite_id", "robot_expiry", "created_at", "updated_at",
+		}).AddRow(3, "robot$sat", "hash", "99", 7, nil, now, now))
+	mock.ExpectQuery("WHERE satellite_id").WithArgs(int32(7)).
+		WillReturnRows(sqlmock.NewRows([]string{"satellite_id", "group_id"}).AddRow(7, group.id))
+	mock.ExpectQuery("WHERE id").WithArgs(group.id).WillReturnRows(groupRows(now, group))
+	mock.ExpectCommit()
+
+	body, err := json.Marshal(GroupSyncRequest{
+		Group: "edge-a",
+		Artifacts: []GroupArtifact{
+			{Repository: "satellite/alpine", Tag: []string{"latest"}},
+			{Repository: "store-a/app", Tag: []string{"latest"}},
+		},
+	})
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/groups/sync", bytes.NewReader(body))
+	rr := httptest.NewRecorder()
+	server.SyncGroup(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code)
+	require.Equal(t, []string{"state", "robot"}, fake.steps)
+	require.Equal(t, []string{"satellite", "store-a"}, fake.projects)
+	require.True(t, fake.satelliteProjectNew, "CreateSatelliteProject should run when Harbor reports satellite missing")
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
 func TestSyncGroupReportsHarborLookupFailureAsBadGateway(t *testing.T) {
 	// If the Harbor project lookup itself errors, SyncGroup should respond
 	// with 502 Bad Gateway and the underlying error should surface in the
@@ -184,10 +236,11 @@ func groupRows(now time.Time, group syncGroupRow) *sqlmock.Rows {
 
 // fakeGroupSync records the Harbor calls SyncGroup makes.
 type fakeGroupSync struct {
-	failState     bool
-	projectExists func(ctx context.Context, name string) (bool, error)
-	steps         []string
-	projects      []string
+	failState           bool
+	projectExists       func(ctx context.Context, name string) (bool, error)
+	steps               []string
+	projects            []string
+	satelliteProjectNew bool
 }
 
 func (f *fakeGroupSync) ProjectExists(ctx context.Context, name string) (bool, error) {
@@ -197,7 +250,8 @@ func (f *fakeGroupSync) ProjectExists(ctx context.Context, name string) (bool, e
 	return true, nil
 }
 
-func (*fakeGroupSync) CreateSatelliteProject(context.Context) (bool, error) {
+func (f *fakeGroupSync) CreateSatelliteProject(context.Context) (bool, error) {
+	f.satelliteProjectNew = true
 	return true, nil
 }
 
