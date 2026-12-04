@@ -109,11 +109,15 @@ func (s *StatusReportingProcess) Execute(ctx context.Context) error {
 	s.mu.Unlock()
 
 	var registryURL string
+	var username, password string
 	if s.cm.GetOwnRegistry() {
 		registryURL = utils.FormatRegistryURL(s.cm.GetLocalRegistryURL())
+		creds := s.cm.GetRemoteRegistryCredentials()
+		username = creds.Username
+		password = creds.Password
 	}
 	insecure := s.cm.UseUnsecure()
-	collectStatusReportParams(ctx, heartbeatDuration, req, metricsCfg, registryURL, insecure)
+	collectStatusReportParams(ctx, heartbeatDuration, req, metricsCfg, registryURL, username, password, insecure)
 
 	log.Info().Msg("Sending Status Report")
 	groundControlURL := s.cm.ResolveGroundControlURL()

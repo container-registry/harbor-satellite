@@ -112,7 +112,7 @@ func TestFetchCatalog(t *testing.T) {
 
 		client := srv.Client()
 		addr := strings.TrimPrefix(srv.URL, "http://")
-		repos, err := fetchCatalog(context.Background(), client, addr, true)
+		repos, err := fetchCatalog(context.Background(), client, addr, "", "", true)
 		require.NoError(t, err)
 		require.Equal(t, []string{"library/nginx", "library/alpine"}, repos)
 	})
@@ -125,7 +125,7 @@ func TestFetchCatalog(t *testing.T) {
 
 		client := srv.Client()
 		addr := strings.TrimPrefix(srv.URL, "http://")
-		repos, err := fetchCatalog(context.Background(), client, addr, true)
+		repos, err := fetchCatalog(context.Background(), client, addr, "", "", true)
 		require.NoError(t, err)
 		require.Empty(t, repos)
 	})
@@ -138,15 +138,45 @@ func TestFetchCatalog(t *testing.T) {
 
 		client := srv.Client()
 		addr := strings.TrimPrefix(srv.URL, "http://")
-		_, err := fetchCatalog(context.Background(), client, addr, true)
+		_, err := fetchCatalog(context.Background(), client, addr, "", "", true)
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "500")
 	})
 
 	t.Run("unreachable server returns error", func(t *testing.T) {
 		client := &http.Client{}
-		_, err := fetchCatalog(context.Background(), client, "127.0.0.1:1", true)
+		_, err := fetchCatalog(context.Background(), client, "127.0.0.1:1", "", "", true)
 		require.Error(t, err)
+	})
+
+	t.Run("authenticated registry requires credentials", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, pass, ok := r.BasicAuth()
+			if !ok || user != "testuser" || pass != "testpass" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			writeJSON(t, w, catalogResponse{Repositories: []string{"private/repo"}})
+		}))
+		defer srv.Close()
+
+		client := srv.Client()
+		addr := strings.TrimPrefix(srv.URL, "http://")
+
+		// Without credentials - should fail
+		_, err := fetchCatalog(context.Background(), client, addr, "", "", true)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "401")
+
+		// With correct credentials - should succeed
+		repos, err := fetchCatalog(context.Background(), client, addr, "testuser", "testpass", true)
+		require.NoError(t, err)
+		require.Equal(t, []string{"private/repo"}, repos)
+
+		// With wrong credentials - should fail
+		_, err = fetchCatalog(context.Background(), client, addr, "wrong", "creds", true)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "401")
 	})
 }
 
@@ -160,7 +190,7 @@ func TestFetchTags(t *testing.T) {
 
 		client := srv.Client()
 		addr := strings.TrimPrefix(srv.URL, "http://")
-		tags, err := fetchTags(context.Background(), client, addr, "library/nginx", true)
+		tags, err := fetchTags(context.Background(), client, addr, "library/nginx", "", "", true)
 		require.NoError(t, err)
 		require.Equal(t, []string{"latest", "1.25"}, tags)
 	})
@@ -173,7 +203,7 @@ func TestFetchTags(t *testing.T) {
 
 		client := srv.Client()
 		addr := strings.TrimPrefix(srv.URL, "http://")
-		tags, err := fetchTags(context.Background(), client, addr, "library/nginx", true)
+		tags, err := fetchTags(context.Background(), client, addr, "library/nginx", "", "", true)
 		require.NoError(t, err)
 		require.Empty(t, tags)
 	})
@@ -186,8 +216,33 @@ func TestFetchTags(t *testing.T) {
 
 		client := srv.Client()
 		addr := strings.TrimPrefix(srv.URL, "http://")
-		_, err := fetchTags(context.Background(), client, addr, "nonexistent", true)
+		_, err := fetchTags(context.Background(), client, addr, "nonexistent", "", "", true)
 		require.Error(t, err)
+	})
+
+	t.Run("authenticated registry requires credentials", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, pass, ok := r.BasicAuth()
+			if !ok || user != "testuser" || pass != "testpass" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			writeJSON(t, w, tagsResponse{Tags: []string{"v1", "v2"}})
+		}))
+		defer srv.Close()
+
+		client := srv.Client()
+		addr := strings.TrimPrefix(srv.URL, "http://")
+
+		// Without credentials - should fail
+		_, err := fetchTags(context.Background(), client, addr, "private/repo", "", "", true)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "401")
+
+		// With correct credentials - should succeed
+		tags, err := fetchTags(context.Background(), client, addr, "private/repo", "testuser", "testpass", true)
+		require.NoError(t, err)
+		require.Equal(t, []string{"v1", "v2"}, tags)
 	})
 }
 
@@ -200,7 +255,7 @@ func TestCollectCachedImages(t *testing.T) {
 
 		addr := strings.TrimPrefix(srv.URL, "http://")
 		ctx := testContext()
-		images, err := collectCachedImages(ctx, addr, true)
+		images, err := collectCachedImages(ctx, addr, "", "", true)
 		require.NoError(t, err)
 		require.Empty(t, images)
 		require.NotNil(t, images)
@@ -218,15 +273,101 @@ func TestCollectCachedImages(t *testing.T) {
 
 		addr := strings.TrimPrefix(srv.URL, "http://")
 		ctx := testContext()
-		images, err := collectCachedImages(ctx, addr, true)
+		images, err := collectCachedImages(ctx, addr, "", "", true)
 		require.NoError(t, err)
 		require.Empty(t, images)
 	})
 
 	t.Run("unreachable registry returns error", func(t *testing.T) {
 		ctx := testContext()
-		_, err := collectCachedImages(ctx, "127.0.0.1:1", true)
+		_, err := collectCachedImages(ctx, "127.0.0.1:1", "", "", true)
 		require.Error(t, err)
+	})
+
+	t.Run("authenticated registry with valid credentials", func(t *testing.T) {
+		manifest := `{
+			"schemaVersion": 2,
+			"mediaType": "application/vnd.oci.image.manifest.v1+json",
+			"config": {"mediaType": "application/vnd.oci.image.config.v1+json", "size": 1000, "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			"layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "size": 5000, "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]
+		}`
+		
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, pass, ok := r.BasicAuth()
+			if !ok || user != "u" || pass != "p" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			switch r.URL.Path {
+			case "/v2/_catalog":
+				writeJSON(t, w, catalogResponse{Repositories: []string{"app/one"}})
+			case "/v2/app/one/tags/list":
+				writeJSON(t, w, tagsResponse{Tags: []string{"v1"}})
+			case "/v2/app/one/manifests/v1":
+				w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
+				_, _ = w.Write([]byte(manifest))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		ctx := testContext()
+		images, err := collectCachedImages(ctx, addr, "u", "p", true)
+		require.NoError(t, err)
+		require.Len(t, images, 1)
+		require.Contains(t, images[0].Reference, "app/one:v1")
+	})
+
+	t.Run("authenticated registry without credentials fails", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, pass, ok := r.BasicAuth()
+			if !ok || user != "u" || pass != "p" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			switch r.URL.Path {
+			case "/v2/_catalog":
+				writeJSON(t, w, catalogResponse{Repositories: []string{"app/one"}})
+			case "/v2/app/one/tags/list":
+				writeJSON(t, w, tagsResponse{Tags: []string{"v1"}})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		ctx := testContext()
+		_, err := collectCachedImages(ctx, addr, "", "", true)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "401")
+	})
+
+	t.Run("authenticated registry with wrong credentials fails", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			user, pass, ok := r.BasicAuth()
+			if !ok || user != "u" || pass != "p" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			switch r.URL.Path {
+			case "/v2/_catalog":
+				writeJSON(t, w, catalogResponse{Repositories: []string{"app/one"}})
+			case "/v2/app/one/tags/list":
+				writeJSON(t, w, tagsResponse{Tags: []string{"v1"}})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		ctx := testContext()
+		_, err := collectCachedImages(ctx, addr, "wrong", "creds", true)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "401")
 	})
 }
 
@@ -242,7 +383,7 @@ func TestCollectImageInfo_MissingManifest(t *testing.T) {
 	defer srv.Close()
 
 	addr := strings.TrimPrefix(srv.URL, "https://")
-	_, err := collectImageInfo(addr+"/library/nginx:latest", crane.WithContext(context.Background()), true)
+	_, err := collectImageInfo(addr+"/library/nginx:latest", crane.WithContext(context.Background()), "", "", true)
 	require.Error(t, err)
 }
 
@@ -279,7 +420,7 @@ func TestCollectImageInfo_FullFlow(t *testing.T) {
 
 	addr := strings.TrimPrefix(srv.URL, "https://")
 
-	img, err := collectImageInfo(addr+"/library/nginx:latest", crane.WithContext(context.Background()), true)
+	img, err := collectImageInfo(addr+"/library/nginx:latest", crane.WithContext(context.Background()), "", "", true)
 	require.NoError(t, err)
 	require.Contains(t, img.Reference, "library/nginx:latest@"+expectedDigest)
 	require.Equal(t, int64(9000), img.SizeBytes)
