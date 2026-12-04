@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -110,6 +111,16 @@ func TestSyncHandler_WithCachedImages(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+// serverReceiveTime checks that reported_at comes from Ground Control's clock.
+type serverReceiveTime struct {
+	since time.Time
+}
+
+func (m serverReceiveTime) Match(value driver.Value) bool {
+	reportedAt, ok := value.(time.Time)
+	return ok && !reportedAt.Before(m.since) && !reportedAt.After(time.Now()) && reportedAt.Location() == time.UTC
+}
+
 func TestSyncHandler_NoCachedImages(t *testing.T) {
 	server, mock := newMockServer(t)
 
@@ -137,13 +148,16 @@ func TestSyncHandler_NoCachedImages(t *testing.T) {
 		sql.NullString{}, sql.NullInt64{}, sql.NullInt64{}, sql.NullInt64{},
 		sql.NullInt32{Int32: 0, Valid: true}, now, now, pq.Array([]int32(nil)),
 	)
-	mock.ExpectQuery("INSERT INTO satellite_status").WillReturnRows(statusRows)
+	mock.ExpectQuery("INSERT INTO satellite_status").
+		WithArgs(int32(1), "", nil, nil, "0.00", int64(0), int64(0), int64(0), int32(0),
+			serverReceiveTime{since: time.Now()}, pq.Array([]int32(nil))).
+		WillReturnRows(statusRows)
 
 	mock.ExpectExec("UPDATE satellites SET last_seen").WillReturnResult(sqlmock.NewResult(0, 1))
 
 	reqBody := SatelliteStatusRequest{
 		Name:               "edge-01",
-		RequestCreatedTime: now,
+		RequestCreatedTime: now.Add(24 * time.Hour),
 	}
 	body := mustMarshalJSON(t, reqBody)
 	req := httptest.NewRequest(http.MethodPost, "/satellites/sync", bytes.NewReader(body))
