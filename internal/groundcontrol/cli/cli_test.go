@@ -364,6 +364,76 @@ func TestUnauthorizedStoredTokenIsRemoved(t *testing.T) {
 	require.ErrorContains(t, err, "authentication token is required")
 }
 
+func TestRejectedPasswordKeepsStoredToken(t *testing.T) {
+	tests := []struct {
+		name string
+		path string
+		args []string
+	}{
+		{
+			name: "wrong current password on own-password",
+			path: "/api/users/password",
+			args: []string{"update", "own-password"},
+		},
+		{
+			name: "wrong password on a second login",
+			path: "/login",
+			args: []string{"auth", "login", "--username", "admin"},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			require.NoError(t, os.RemoveAll(credentialsFile))
+			t.Setenv("GROUND_CONTROL_PASSWORD", "login-password")
+			t.Setenv("GROUND_CONTROL_CURRENT_PASSWORD", "wrong-password")
+			t.Setenv("GROUND_CONTROL_NEW_PASSWORD", "new-password")
+
+			var mu sync.Mutex
+			rejectPassword := false
+			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+				mu.Lock()
+				reject := rejectPassword
+				mu.Unlock()
+
+				switch {
+				case reject && request.URL.Path == test.path:
+					// The session token is still valid; only the password in the body was rejected.
+					writer.WriteHeader(http.StatusUnauthorized)
+				case request.URL.Path == "/login":
+					writer.Header().Set("Content-Type", "application/json")
+					_, err := fmt.Fprintf(
+						writer,
+						`{"expires_at":%q,"token":"stored-token"}`,
+						time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+					)
+					require.NoError(t, err)
+				case request.URL.Path == "/api/users":
+					require.Equal(t, "Bearer stored-token", request.Header.Get("Authorization"))
+					writer.Header().Set("Content-Type", "application/json")
+					_, err := writer.Write([]byte(`[]`))
+					require.NoError(t, err)
+				default:
+					http.NotFound(writer, request)
+				}
+			}))
+			defer server.Close()
+
+			_, err := execute(t, "--server", server.URL, "auth", "login", "--username", "admin")
+			require.NoError(t, err)
+
+			mu.Lock()
+			rejectPassword = true
+			mu.Unlock()
+			_, err = execute(t, append([]string{"--server", server.URL}, test.args...)...)
+			require.ErrorContains(t, err, "401 Unauthorized")
+
+			_, err = execute(t, "--server", server.URL, "get", "users")
+			require.NoError(t, err)
+		})
+	}
+}
+
 func TestSpireAgentFilterIsTrimmed(t *testing.T) {
 	t.Parallel()
 

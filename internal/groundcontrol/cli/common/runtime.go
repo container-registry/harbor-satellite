@@ -69,6 +69,21 @@ func (r *Runtime) ValidateAuth() error {
 	return nil
 }
 
+// rejectsPasswordWithUnauthorized reports whether the request targets an
+// endpoint that answers 401 for a wrong password in the request body. Such a
+// response says nothing about the session token, so the stored session stays.
+func rejectsPasswordWithUnauthorized(request *http.Request) bool {
+	path := strings.TrimRight(request.URL.Path, "/")
+	switch request.Method {
+	case http.MethodPost:
+		return strings.HasSuffix(path, "/login")
+	case http.MethodPatch:
+		return strings.HasSuffix(path, "/api/users/password")
+	default:
+		return false
+	}
+}
+
 type storedTokenDoer struct {
 	client  *http.Client
 	runtime *Runtime
@@ -81,6 +96,9 @@ func (d *storedTokenDoer) Do(request *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if response.StatusCode != http.StatusUnauthorized || !d.runtime.UsingStoredToken() {
+		return response, nil
+	}
+	if rejectsPasswordWithUnauthorized(request) {
 		return response, nil
 	}
 	if err := d.runtime.RemoveStoredToken(); err != nil {
