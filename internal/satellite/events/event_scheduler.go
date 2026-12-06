@@ -2,6 +2,7 @@ package events
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/container-registry/harbor-satellite/internal/satellite/scheduler"
@@ -23,6 +24,10 @@ func NewEventScheduler(log *zerolog.Logger) *EventScheduler {
 }
 
 func (s *EventScheduler) Register(ctx context.Context, sched *scheduler.Scheduler) {
+	if sched == nil {
+		return
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -33,10 +38,31 @@ func (s *EventScheduler) Register(ctx context.Context, sched *scheduler.Schedule
 }
 
 func (s *EventScheduler) SendEvent(event string) {
+	s.mu.Lock()
 	sched, ok := s.eventMap[event]
+	s.mu.Unlock()
 	if !ok {
 		return
 	}
 
 	sched.Trigger()
+}
+
+// Stop gracefully stops all registered event schedulers.
+func (s *EventScheduler) Stop(ctx context.Context) error {
+	s.mu.Lock()
+	schedulers := make([]*scheduler.Scheduler, 0, len(s.eventMap))
+	for _, sched := range s.eventMap {
+		schedulers = append(schedulers, sched)
+	}
+	s.mu.Unlock()
+
+	var errs []error
+	for _, sched := range schedulers {
+		if err := sched.Stop(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
 }

@@ -2,7 +2,6 @@ package satellite
 
 import (
 	"context"
-	"errors"
 
 	runtime "github.com/container-registry/harbor-satellite/internal/satellite/container_runtime"
 	"github.com/container-registry/harbor-satellite/internal/satellite/events"
@@ -119,7 +118,7 @@ func (s *Satellite) Run(ctx context.Context) error {
 
 	// Registering events
 	log.Info().Msg("registering events")
-	err = s.registerEvents(context.Background(), s.cm)
+	err = s.registerEvents(ctx, s.cm)
 	if err != nil {
 		return err
 	}
@@ -160,6 +159,13 @@ func (s *Satellite) Stop(ctx context.Context) {
 		}
 	}
 
+	if s.eventscheduler != nil {
+		if err := s.eventscheduler.Stop(ctx); err != nil {
+			failedCount++
+			log.Warn().Err(err).Msg("Event scheduler stop failed")
+		}
+	}
+
 	if failedCount > 0 {
 		log.Warn().Int("failed_count", failedCount).Msg("Some schedulers failed to stop")
 	} else {
@@ -171,16 +177,17 @@ func (s *Satellite) Stop(ctx context.Context) {
 // and executes
 func (s *Satellite) registerEvents(ctx context.Context, cm *config.ConfigManager) error {
 	log := logger.FromContext(ctx)
-	var errs []error
 
 	// Create Event Schedulers
 	refreshSched, err := events.NewRefreshCredentialsEvent(cm, log)
 	if err != nil {
-		errs = append(errs, err)
+		return err
 	}
 
 	// Register Schedulers
-	s.eventscheduler.Register(ctx, refreshSched)
+	if s.eventscheduler != nil {
+		s.eventscheduler.Register(ctx, refreshSched)
+	}
 
-	return errors.Join(errs...)
+	return nil
 }
