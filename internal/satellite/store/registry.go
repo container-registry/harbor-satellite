@@ -139,7 +139,7 @@ func (r *RegistryStore) Replicate(ctx context.Context, source Store, artifacts [
 			if err != nil {
 				return err
 			}
-			if err := oras.CopyGraph(ctx, from, to, desc, oras.DefaultCopyGraphOptions); err != nil {
+			if err := oras.CopyGraph(ctx, from, to, desc, countingCopyGraphOptions()); err != nil {
 				return err
 			}
 			continue
@@ -158,7 +158,7 @@ func (r *RegistryStore) Replicate(ctx context.Context, source Store, artifacts [
 		if err := rejectUnlistedDigest(desc, artifact); err != nil {
 			return err
 		}
-		if err := oras.CopyGraph(ctx, from, to, desc, oras.DefaultCopyGraphOptions); err != nil {
+		if err := oras.CopyGraph(ctx, from, to, desc, countingCopyGraphOptions()); err != nil {
 			return err
 		}
 		if err := to.Tag(ctx, desc, artifact.destinationIdentifier()); err != nil {

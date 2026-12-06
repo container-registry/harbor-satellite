@@ -52,6 +52,18 @@ func TestOCIStoreReplicatesAndStreamsManifestGraph(t *testing.T) {
 	require.Equal(t, layer, blobPayload)
 }
 
+func TestReplicateRecordsCopiedDescriptorBytes(t *testing.T) {
+	remote, _, manifestDesc, layer, _ := testArtifact(t)
+	local, err := NewOCIStore(t.TempDir())
+	require.NoError(t, err)
+	ctx := withCopiedBytes(context.Background())
+	artifact := Artifact{Name: "team/app", Tag: "latest", Digest: manifestDesc.Digest.String()}
+
+	require.NoError(t, local.Replicate(ctx, remote, []Artifact{artifact}))
+
+	require.GreaterOrEqual(t, copiedByteCount(ctx), int64(len(layer)))
+}
+
 func TestOCIStoreDropsStagedGraphWhenDigestDiffers(t *testing.T) {
 	remote, _, manifestDesc, _, _ := testArtifact(t)
 	local, err := NewOCIStore(t.TempDir())

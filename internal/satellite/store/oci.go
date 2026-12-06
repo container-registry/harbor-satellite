@@ -244,12 +244,12 @@ func copyIntoStage(ctx context.Context, source Store, remote oras.Target, stage,
 		if err != nil {
 			return ocispec.Descriptor{}, err
 		}
-		if err := oras.CopyGraph(ctx, remote, dst, desc, oras.DefaultCopyGraphOptions); err != nil {
+		if err := oras.CopyGraph(ctx, remote, dst, desc, countingCopyGraphOptions()); err != nil {
 			return ocispec.Descriptor{}, fmt.Errorf("stage blob %s: %w", desc.Digest, err)
 		}
 		return desc, nil
 	}
-	desc, err := oras.Copy(ctx, remote, artifact.sourceIdentifier(), dst, artifact.Reference(), oras.DefaultCopyOptions)
+	desc, err := oras.Copy(ctx, remote, artifact.sourceIdentifier(), dst, artifact.Reference(), countingCopyOptions())
 	if err != nil {
 		return ocispec.Descriptor{}, fmt.Errorf("stage artifact %s: %w", artifact.Reference(), err)
 	}

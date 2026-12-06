@@ -165,6 +165,7 @@ func (f *FetchAndReplicateStateProcess) Execute(ctx context.Context) error {
 		return nil
 	}
 	log.Info().Msg(reason)
+	f.logGroupFilterSkips(&log)
 
 	satelliteState, err := f.fetchSatelliteRootStateTimed(ctx, satelliteStateURL, srcUsername, srcPassword, useUnsecure, &log)
 	if err != nil {
@@ -897,6 +898,20 @@ func (f *FetchAndReplicateStateProcess) wrapWithPeerFill(local store.Store) (sto
 		Retries:     retries,
 		Concurrency: cfg.Concurrency,
 	})
+}
+
+// logGroupFilterSkips records peers the group filter removed. peerStores
+// builds clients only for the peers that remain, so a skipped peer is not dialed.
+func (f *FetchAndReplicateStateProcess) logGroupFilterSkips(log *zerolog.Logger) {
+	cfg := f.cm.GetPeerDistributionConfig()
+	for _, peer := range peers.ExcludedByGroup(cfg) {
+		log.Info().
+			Str("id", peer.ID).
+			Str("peer", string(peer.URL)).
+			Strs("local_groups", cfg.LocalGroups).
+			Strs("groups", peer.Groups).
+			Msg("peer skipped because groups do not overlap")
+	}
 }
 
 func (f *FetchAndReplicateStateProcess) peerStores() []store.Store {
