@@ -225,3 +225,70 @@ func TestMultipleSchedulers_GracefulShutdown(t *testing.T) {
 		t.Fatal("timed out waiting for all schedulers to stop")
 	}
 }
+
+func TestNewScheduler_DoesNotExecuteUntilTriggered(t *testing.T) {
+	executed := make(chan struct{}, 2)
+	proc := &mockProcess{
+		name: "event-task",
+		execFn: func(_ context.Context) error {
+			executed <- struct{}{}
+			return nil
+		},
+	}
+
+	sched, err := NewScheduler(proc, nopLogger())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	sched.Start(ctx)
+
+	select {
+	case <-executed:
+		t.Fatal("event scheduler executed immediately on Start without Trigger")
+	case <-time.After(80 * time.Millisecond):
+	}
+	require.Equal(t, int32(0), proc.execCount.Load())
+
+	sched.Trigger()
+
+	select {
+	case <-executed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for triggered execution")
+	}
+	require.Equal(t, int32(1), proc.execCount.Load())
+
+	cancel()
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stopCancel()
+	require.NoError(t, sched.Stop(stopCtx))
+}
+
+func TestNewScheduler_TriggerAfterStopDoesNotBlock(t *testing.T) {
+	proc := &mockProcess{name: "stopped-event-task"}
+
+	sched, err := NewScheduler(proc, nopLogger())
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sched.Start(ctx)
+	cancel()
+
+	stopCtx, stopCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer stopCancel()
+	require.NoError(t, sched.Stop(stopCtx))
+
+	done := make(chan struct{})
+	go func() {
+		sched.Trigger()
+		sched.Trigger()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("Trigger blocked after scheduler stopped")
+	}
+}

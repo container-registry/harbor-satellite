@@ -14,13 +14,14 @@ import (
 
 // Scheduler manages the execution of processes with configurable intervals.
 type Scheduler struct {
-	tickerCancel context.CancelFunc
-	triggerChan  chan time.Time
-	name         string
-	process      process.Process
-	log          *zerolog.Logger
-	mu           sync.Mutex
-	wg           sync.WaitGroup
+	tickerCancel   context.CancelFunc
+	triggerChan    chan time.Time
+	name           string
+	process        process.Process
+	log            *zerolog.Logger
+	runImmediately bool
+	mu             sync.Mutex
+	wg             sync.WaitGroup
 }
 
 // NewSchedulerWithInterval creates a new scheduler with a parsed interval string
@@ -32,15 +33,16 @@ func NewSchedulerWithInterval(intervalExpr string, process process.Process, log 
 
 	log.Info().Msgf("time interval for scheduler for process: %s , is %s", process.Name(), duration.String())
 
-	triggerChan := make(chan time.Time)
+	triggerChan := make(chan time.Time, 1)
 	ctx, triggerCancel := context.WithCancel(context.Background())
 
 	sched := &Scheduler{
-		triggerChan:  triggerChan,
-		tickerCancel: triggerCancel,
-		name:         process.Name(),
-		process:      process,
-		log:          log,
+		triggerChan:    triggerChan,
+		tickerCancel:   triggerCancel,
+		name:           process.Name(),
+		process:        process,
+		log:            log,
+		runImmediately: true,
 	}
 
 	createTrigger(ctx, duration, triggerChan)
@@ -50,11 +52,12 @@ func NewSchedulerWithInterval(intervalExpr string, process process.Process, log 
 
 func NewScheduler(process process.Process, log *zerolog.Logger) (*Scheduler, error) {
 	return &Scheduler{
-		tickerCancel: func() {},
-		triggerChan:  make(chan time.Time),
-		name:         process.Name(),
-		process:      process,
-		log:          log,
+		tickerCancel:   func() {},
+		triggerChan:    make(chan time.Time, 1),
+		name:           process.Name(),
+		process:        process,
+		log:            log,
+		runImmediately: false,
 	}, nil
 }
 
@@ -73,8 +76,9 @@ func (s *Scheduler) run(ctx context.Context) {
 		Str("Process", s.process.Name()).
 		Msg("Starting scheduler")
 
-	// Run once immediately
-	s.launchProcess(ctx)
+	if s.runImmediately {
+		s.launchProcess(ctx)
+	}
 
 	for {
 		select {
@@ -102,8 +106,13 @@ func (s *Scheduler) run(ctx context.Context) {
 	}
 }
 
+// Trigger requests an execution of the scheduled process without blocking.
+// Duplicate pending triggers coalesce, and calls after shutdown are ignored.
 func (s *Scheduler) Trigger() {
-	s.triggerChan <- time.Now()
+	select {
+	case s.triggerChan <- time.Now():
+	default:
+	}
 }
 
 func createTrigger(ctx context.Context, duration time.Duration, trigger chan time.Time) {
