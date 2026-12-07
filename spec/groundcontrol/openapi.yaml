@@ -244,6 +244,12 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/AppError"
+        "413":
+          description: Request body is larger than 1 MiB.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppError"
         "500":
           description: Configuration could not be updated.
           content:

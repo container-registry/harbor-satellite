@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	jsonpatch "github.com/evanphx/json-patch"
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/require"
 )
@@ -223,6 +225,97 @@ func TestConfigMergePatchPreservesExplicitNull(t *testing.T) {
 			encoded, err := json.Marshal(patch)
 			require.NoError(t, err)
 			require.JSONEq(t, tt.input, string(encoded))
+		})
+	}
+}
+
+// A patch that sets flags to false must turn them off. Re-encoding the patch
+// through ConfigMergePatch dropped every false value, so they stayed true.
+func TestReadConfigMergePatchTurnsFlagsOff(t *testing.T) {
+	const existing = `{
+		"app_config": {
+			"bring_own_registry": true,
+			"use_unsecure": true,
+			"encrypt_config": true,
+			"log_level": "info",
+			"tls": {"skip_verify": true},
+			"metrics": {"collect_cpu": true},
+			"direct_delivery": {"enabled": true, "image_dir": "/old"},
+			"registry_fallback": {"enabled": true, "registries": ["quay.io"]},
+			"peer_distribution": {"enabled": true, "timeout": "10s"}
+		}
+	}`
+	const patchBody = `{
+		"app_config": {
+			"bring_own_registry": false,
+			"use_unsecure": false,
+			"encrypt_config": false,
+			"log_level": "debug",
+			"tls": {"skip_verify": false},
+			"metrics": {"collect_cpu": false},
+			"direct_delivery": {"enabled": false, "image_dir": "/var/lib/rancher/k3s/agent/images"},
+			"registry_fallback": {"enabled": false, "registries": ["docker.io"]},
+			"peer_distribution": {"enabled": false, "timeout": "30s"}
+		}
+	}`
+
+	req := httptest.NewRequest(http.MethodPatch, "/api/configs/test-config", bytes.NewReader([]byte(patchBody)))
+	patch, err := readConfigMergePatch(httptest.NewRecorder(), req)
+	require.NoError(t, err)
+
+	patched, err := jsonpatch.MergePatch([]byte(existing), patch)
+	require.NoError(t, err)
+
+	const want = `{
+		"app_config": {
+			"bring_own_registry": false,
+			"use_unsecure": false,
+			"encrypt_config": false,
+			"log_level": "debug",
+			"tls": {"skip_verify": false},
+			"metrics": {"collect_cpu": false},
+			"direct_delivery": {"enabled": false, "image_dir": "/var/lib/rancher/k3s/agent/images"},
+			"registry_fallback": {"enabled": false, "registries": ["docker.io"]},
+			"peer_distribution": {"enabled": false, "timeout": "30s"}
+		}
+	}`
+	require.JSONEq(t, want, string(patched))
+}
+
+// logLevelPatch returns a valid patch body of exactly size bytes.
+func logLevelPatch(size int) string {
+	const prefix, suffix = `{"app_config":{"log_level":"`, `"}}`
+	return prefix + strings.Repeat("a", size-len(prefix)-len(suffix)) + suffix
+}
+
+func TestReadConfigMergePatchAcceptsBodyAtLimit(t *testing.T) {
+	body := logLevelPatch(maxConfigPatchBytes)
+	req := httptest.NewRequest(http.MethodPatch, "/api/configs/test-config", strings.NewReader(body))
+	patch, err := readConfigMergePatch(httptest.NewRecorder(), req)
+	require.NoError(t, err)
+	require.Len(t, patch, maxConfigPatchBytes)
+}
+
+func TestUpdateConfigHandler_RejectsBadBody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		code int
+	}{
+		{"not json", `not json`, http.StatusBadRequest},
+		{"array", `[]`, http.StatusBadRequest},
+		{"wrong type", `{"app_config":{"use_unsecure":"yes"}}`, http.StatusBadRequest},
+		{"too large", logLevelPatch(maxConfigPatchBytes + 1), http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// No database calls are expected: reaching the database would fail with a 500.
+			server, _ := newMockServer(t)
+			req := httptest.NewRequest(http.MethodPatch, "/api/configs/test-config", strings.NewReader(tc.body))
+			rr := httptest.NewRecorder()
+
+			server.UpdateConfig(rr, req, "test-config")
+
+			require.Equal(t, tc.code, rr.Code, rr.Body.String())
 		})
 	}
 }
