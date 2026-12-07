@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"reflect"
@@ -264,10 +265,27 @@ func (s *Server) CreateConfig(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request, configName string) {
-	var req ConfigMergePatch
+// readConfigMergePatch reads an UpdateConfig body, checks that it is a valid
+// ConfigMergePatch, and returns the body as sent. The body must not be
+// re-encoded through ConfigMergePatch: its generated fields are omitzero, so
+// false and other zero values would be dropped and a patch could never set them.
+func readConfigMergePatch(r *http.Request) ([]byte, error) {
+	invalid := &AppError{Message: "Invalid request body", Code: http.StatusBadRequest}
 
-	if err := DecodeRequestBody(r, &req); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		return nil, invalid
+	}
+	var req ConfigMergePatch
+	if err := json.Unmarshal(body, &req); err != nil {
+		return nil, invalid
+	}
+	return body, nil
+}
+
+func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request, configName string) {
+	patch, err := readConfigMergePatch(r)
+	if err != nil {
 		log.Println("Error decoding request body: ", err)
 		HandleAppError(w, err)
 		return
@@ -323,14 +341,7 @@ func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request, configName
 		return
 	}
 
-	configJson, err := json.Marshal(req)
-	if err != nil {
-		log.Println("Could not marshal JSON: ", err)
-		HandleAppError(w, err)
-		return
-	}
-
-	patchedJson, err := jsonpatch.MergePatch(existing.Config, configJson)
+	patchedJson, err := jsonpatch.MergePatch(existing.Config, patch)
 	if err != nil {
 		log.Printf("error: unable to apply patch %v", err)
 		err := &AppError{
