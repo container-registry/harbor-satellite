@@ -381,6 +381,11 @@ func toNullInt32(n int32) sql.NullInt32 {
 	return sql.NullInt32{Int32: n, Valid: true}
 }
 
+// defaultHeartbeatInterval is assumed when a sync request has no state_report_interval.
+// It matches the stale check in satellite_status.sql, which uses 15 minutes (3x this value)
+// for satellites without an "@every" interval.
+const defaultHeartbeatInterval = 5 * time.Minute
+
 // normalizeHeartbeatInterval validates and normalizes the heartbeat interval to a canonical format.
 // Expected input format: "@every HHhMMmSSs" (e.g., "@every 00h01m30s")
 // Returns the normalized interval string or an error if the format is invalid.
