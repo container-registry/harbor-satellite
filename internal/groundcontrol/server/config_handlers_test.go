@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -259,7 +260,7 @@ func TestReadConfigMergePatchTurnsFlagsOff(t *testing.T) {
 	}`
 
 	req := httptest.NewRequest(http.MethodPatch, "/api/configs/test-config", bytes.NewReader([]byte(patchBody)))
-	patch, err := readConfigMergePatch(req)
+	patch, err := readConfigMergePatch(httptest.NewRecorder(), req)
 	require.NoError(t, err)
 
 	patched, err := jsonpatch.MergePatch([]byte(existing), patch)
@@ -281,19 +282,40 @@ func TestReadConfigMergePatchTurnsFlagsOff(t *testing.T) {
 	require.JSONEq(t, want, string(patched))
 }
 
-func TestReadConfigMergePatchRejectsInvalidBody(t *testing.T) {
-	for _, body := range []string{
-		`not json`,
-		`[]`,
-		`{"app_config":{"use_unsecure":"yes"}}`,
-	} {
-		t.Run(body, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPatch, "/api/configs/test-config", bytes.NewReader([]byte(body)))
-			_, err := readConfigMergePatch(req)
+// logLevelPatch returns a valid patch body of exactly size bytes.
+func logLevelPatch(size int) string {
+	const prefix, suffix = `{"app_config":{"log_level":"`, `"}}`
+	return prefix + strings.Repeat("a", size-len(prefix)-len(suffix)) + suffix
+}
 
-			var appErr *AppError
-			require.ErrorAs(t, err, &appErr)
-			require.Equal(t, http.StatusBadRequest, appErr.Code)
+func TestReadConfigMergePatchAcceptsBodyAtLimit(t *testing.T) {
+	body := logLevelPatch(maxConfigPatchBytes)
+	req := httptest.NewRequest(http.MethodPatch, "/api/configs/test-config", strings.NewReader(body))
+	patch, err := readConfigMergePatch(httptest.NewRecorder(), req)
+	require.NoError(t, err)
+	require.Len(t, patch, maxConfigPatchBytes)
+}
+
+func TestUpdateConfigHandler_RejectsBadBody(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		code int
+	}{
+		{"not json", `not json`, http.StatusBadRequest},
+		{"array", `[]`, http.StatusBadRequest},
+		{"wrong type", `{"app_config":{"use_unsecure":"yes"}}`, http.StatusBadRequest},
+		{"too large", logLevelPatch(maxConfigPatchBytes + 1), http.StatusRequestEntityTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// No database calls are expected: reaching the database would fail with a 500.
+			server, _ := newMockServer(t)
+			req := httptest.NewRequest(http.MethodPatch, "/api/configs/test-config", strings.NewReader(tc.body))
+			rr := httptest.NewRecorder()
+
+			server.UpdateConfig(rr, req, "test-config")
+
+			require.Equal(t, tc.code, rr.Code, rr.Body.String())
 		})
 	}
 }

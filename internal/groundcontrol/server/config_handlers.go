@@ -265,14 +265,21 @@ func (s *Server) CreateConfig(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
+// maxConfigPatchBytes caps an UpdateConfig body. A satellite config is a few KB.
+const maxConfigPatchBytes = 1 << 20
+
 // readConfigMergePatch reads an UpdateConfig body, checks that it is a valid
 // ConfigMergePatch, and returns the body as sent. The body must not be
 // re-encoded through ConfigMergePatch: its generated fields are omitzero, so
 // false and other zero values would be dropped and a patch could never set them.
-func readConfigMergePatch(r *http.Request) ([]byte, error) {
+func readConfigMergePatch(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	invalid := &AppError{Message: "Invalid request body", Code: http.StatusBadRequest}
 
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxConfigPatchBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return nil, &AppError{Message: "Request body too large", Code: http.StatusRequestEntityTooLarge}
+	}
 	if err != nil {
 		return nil, invalid
 	}
@@ -284,7 +291,7 @@ func readConfigMergePatch(r *http.Request) ([]byte, error) {
 }
 
 func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request, configName string) {
-	patch, err := readConfigMergePatch(r)
+	patch, err := readConfigMergePatch(w, r)
 	if err != nil {
 		log.Println("Error decoding request body: ", err)
 		HandleAppError(w, err)
