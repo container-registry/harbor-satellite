@@ -1,9 +1,12 @@
 package state
 
 import (
+	"bytes"
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/container-registry/harbor-satellite/internal/satellite/store"
@@ -203,6 +206,65 @@ func TestPeerStoreTransportFollowsPeerURL(t *testing.T) {
 	t.Run("http peer stays on plain HTTP", func(t *testing.T) {
 		pull(t, plain.URL, false)
 	})
+}
+
+func TestPeerStoreSkipsNonOverlappingPeer(t *testing.T) {
+	eligible := httptest.NewServer(registry.New())
+	t.Cleanup(eligible.Close)
+	var skippedHits atomic.Int32
+	skipped := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		skippedHits.Add(1)
+	}))
+	t.Cleanup(skipped.Close)
+
+	dir := t.TempDir()
+	cm, err := config.NewConfigManager(
+		filepath.Join(dir, "config.json"),
+		filepath.Join(dir, "prev.json"),
+		"token",
+		"http://gc:8080",
+		false,
+		&config.Config{
+			StateConfig: config.StateConfig{
+				RegistryCredentials: config.RegistryCredentials{
+					URL:      "https://source.example.com",
+					Username: "source-user",
+					Password: "source-password",
+				},
+				StateURL: "https://source.example.com/satellite/state:latest",
+			},
+			AppConfig: config.AppConfig{UseUnsecure: true},
+		},
+	)
+	require.NoError(t, err)
+	cm.With(func(cfg *config.Config) {
+		cfg.AppConfig.PeerDistribution = config.PeerDistributionConfig{
+			Enabled:      true,
+			ReachoutSats: "group",
+			LocalGroups:  []string{"edge-site-a"},
+			StaticPeers: []config.PeerDescriptor{
+				{ID: "satellite-a", URL: config.URL(eligible.URL), Groups: []string{"edge-site-a"}},
+				{ID: "satellite-b", URL: config.URL(skipped.URL), Groups: []string{"other-site"}},
+			},
+		}
+	})
+
+	process := &FetchAndReplicateStateProcess{cm: cm, storeRoot: t.TempDir()}
+	var buf bytes.Buffer
+	log := zerolog.New(&buf)
+	process.logGroupFilterSkips(&log)
+	got := process.peerStores()
+
+	require.Len(t, got, 1)
+	labeled, ok := got[0].(interface{ Label() string })
+	require.True(t, ok)
+	require.Equal(t, eligible.URL, labeled.Label())
+	_, err = got[0].Pull(context.Background(), store.Artifact{Name: "team/app", Tag: "missing"}, store.PullResourceManifest)
+	require.ErrorIs(t, err, errdef.ErrNotFound)
+	require.Zero(t, skippedHits.Load())
+	require.Contains(t, buf.String(), "peer skipped because groups do not overlap")
+	require.Contains(t, buf.String(), skipped.URL)
+	require.Contains(t, buf.String(), "satellite-b")
 }
 
 func TestCanExecute(t *testing.T) {

@@ -20,6 +20,27 @@ func EligiblePeers(cfg config.PeerDistributionConfig) []config.PeerDescriptor {
 	return filterByReachout(merged, cfg.LocalGroups, cfg.ReachoutSats)
 }
 
+// ExcludedByGroup returns merged peers the group filter leaves out.
+// global and a disabled block return nil. Callers must not dial the result.
+func ExcludedByGroup(cfg config.PeerDistributionConfig) []config.PeerDescriptor {
+	if !cfg.Enabled || cfg.ReachoutSats == "global" {
+		return nil
+	}
+
+	merged := mergePeers(cfg.StaticPeers, cfg.GCPeers)
+	skipped := make([]config.PeerDescriptor, 0)
+	for _, peer := range merged {
+		if groupsIntersect(cfg.LocalGroups, peer.Groups) {
+			continue
+		}
+		skipped = append(skipped, peer)
+	}
+	if len(skipped) == 0 {
+		return nil
+	}
+	return skipped
+}
+
 type rosterSlot struct {
 	peer   config.PeerDescriptor
 	static bool
