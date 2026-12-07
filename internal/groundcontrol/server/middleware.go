@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -98,17 +99,14 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 		// Try Basic auth if Bearer didn't work
 		if !authenticated {
 			if username, password, ok := extractBasicAuth(r); ok {
-				dbUser, err := s.dbQueries.GetUserByUsername(r.Context(), username)
-				if err == nil {
-					valid := auth.VerifyPassword(password, dbUser.PasswordHash)
-					if valid {
-						user = AuthUser{
-							ID:       dbUser.ID,
-							Username: dbUser.Username,
-							Role:     dbUser.Role,
-						}
-						authenticated = true
-					}
+				basicUser, ok, err := s.authenticateBasicUser(r, username, password)
+				if err != nil {
+					WriteJSONError(w, "Internal server error", http.StatusInternalServerError)
+					return
+				}
+				if ok {
+					user = basicUser
+					authenticated = true
 				}
 			}
 		}
@@ -121,6 +119,39 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 		ctx := context.WithValue(r.Context(), userContextKey, user)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// authenticateBasicUser checks user Basic auth credentials with the same
+// account lockout rules as the login handler: a locked account is rejected
+// before the password is checked, a failed attempt is recorded, and a
+// successful one clears earlier failures.
+func (s *Server) authenticateBasicUser(r *http.Request, username, password string) (AuthUser, bool, error) {
+	attempts, err := s.dbQueries.GetLoginAttempts(r.Context(), username)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return AuthUser{}, false, err
+	}
+	hasAttempts := err == nil
+
+	if hasAttempts && attempts.LockedUntil.Valid && attempts.LockedUntil.Time.After(time.Now()) {
+		return AuthUser{}, false, nil
+	}
+
+	dbUser, lookupErr := s.dbQueries.GetUserByUsername(r.Context(), username)
+	valid := lookupErr == nil && auth.VerifyPassword(password, dbUser.PasswordHash)
+	if !valid {
+		s.recordFailedAttempt(r, username)
+		return AuthUser{}, false, nil
+	}
+
+	if hasAttempts && (attempts.FailedCount > 0 || attempts.LockedUntil.Valid) {
+		_ = s.dbQueries.ResetLoginAttempts(r.Context(), username) //nolint:errcheck // same as the login handler
+	}
+
+	return AuthUser{
+		ID:       dbUser.ID,
+		Username: dbUser.Username,
+		Role:     dbUser.Role,
+	}, true, nil
 }
 
 // RequireRole creates middleware that checks if user has the required role

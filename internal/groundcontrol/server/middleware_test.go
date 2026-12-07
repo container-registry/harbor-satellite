@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/container-registry/harbor-satellite/internal/groundcontrol/auth"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/spiffe"
 	"github.com/container-registry/harbor-satellite/internal/shared/crypto"
 	"github.com/stretchr/testify/require"
@@ -232,4 +233,135 @@ func TestSatelliteAuthMiddleware_ExpiredBasicAuth(t *testing.T) {
 
 	require.Equal(t, http.StatusUnauthorized, rec.Code)
 	require.Contains(t, rec.Body.String(), "Unauthorized")
+}
+
+func userBasicAuthRequest(username, password string) *http.Request {
+	req := httptest.NewRequest(http.MethodGet, "/api/users", nil)
+	req.SetBasicAuth(username, password)
+	return req
+}
+
+func serveAuthMiddleware(server *Server, req *http.Request) (*httptest.ResponseRecorder, bool) {
+	var nextCalled bool
+	h := server.AuthMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalled = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec, nextCalled
+}
+
+func loginAttemptRows(failedCount int32, lockedUntil sql.NullTime) *sqlmock.Rows {
+	return sqlmock.NewRows([]string{"id", "username", "failed_count", "locked_until", "last_attempt"}).
+		AddRow(1, "testuser", failedCount, lockedUntil, time.Now())
+}
+
+func TestAuthMiddleware_BasicAuthLockedAccount(t *testing.T) {
+	server, mock := newMockServerWithAuth(t)
+
+	mock.ExpectQuery("SELECT .+ FROM login_attempts").
+		WithArgs("testuser").
+		WillReturnRows(loginAttemptRows(5, sql.NullTime{Time: time.Now().Add(10 * time.Minute), Valid: true}))
+
+	rec, nextCalled := serveAuthMiddleware(server, userBasicAuthRequest("testuser", "SecurePass1"))
+
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
+	require.False(t, nextCalled, "a locked account must not authenticate with Basic auth")
+	require.NoError(t, mock.ExpectationsWereMet(), "the password must not be checked while the account is locked")
+}
+
+func TestAuthMiddleware_BasicAuthWrongPasswordRecordsFailedAttempt(t *testing.T) {
+	server, mock := newMockServerWithAuth(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	hash, err := auth.HashPassword("SecurePass1")
+	require.NoError(t, err)
+
+	mock.ExpectQuery("SELECT .+ FROM login_attempts").
+		WithArgs("testuser").
+		WillReturnRows(loginAttemptRows(4, sql.NullTime{}))
+	mock.ExpectQuery("SELECT .+ FROM users WHERE username").
+		WithArgs("testuser").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "password_hash", "role", "created_at", "updated_at"}).
+			AddRow(1, "testuser", hash, "admin", now, now))
+	mock.ExpectQuery("INSERT INTO login_attempts").
+		WithArgs("testuser").
+		WillReturnRows(loginAttemptRows(5, sql.NullTime{}))
+	mock.ExpectExec("UPDATE login_attempts").
+		WithArgs("testuser", sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	rec, nextCalled := serveAuthMiddleware(server, userBasicAuthRequest("testuser", "WrongPass1"))
+
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
+	require.False(t, nextCalled)
+	require.NoError(t, mock.ExpectationsWereMet(), "the fifth failed attempt must be recorded and lock the account")
+}
+
+func TestAuthMiddleware_BasicAuthUnknownUserRecordsFailedAttempt(t *testing.T) {
+	server, mock := newMockServerWithAuth(t)
+
+	mock.ExpectQuery("SELECT .+ FROM login_attempts").
+		WithArgs("nobody").
+		WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT .+ FROM users WHERE username").
+		WithArgs("nobody").
+		WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("INSERT INTO login_attempts").
+		WithArgs("nobody").
+		WillReturnRows(loginAttemptRows(1, sql.NullTime{}))
+
+	rec, nextCalled := serveAuthMiddleware(server, userBasicAuthRequest("nobody", "WrongPass1"))
+
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
+	require.False(t, nextCalled)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestAuthMiddleware_BasicAuthSuccessResetsFailedAttempts(t *testing.T) {
+	server, mock := newMockServerWithAuth(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	hash, err := auth.HashPassword("SecurePass1")
+	require.NoError(t, err)
+
+	mock.ExpectQuery("SELECT .+ FROM login_attempts").
+		WithArgs("testuser").
+		WillReturnRows(loginAttemptRows(2, sql.NullTime{}))
+	mock.ExpectQuery("SELECT .+ FROM users WHERE username").
+		WithArgs("testuser").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "password_hash", "role", "created_at", "updated_at"}).
+			AddRow(1, "testuser", hash, "admin", now, now))
+	mock.ExpectExec("UPDATE login_attempts").
+		WithArgs("testuser").
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	rec, nextCalled := serveAuthMiddleware(server, userBasicAuthRequest("testuser", "SecurePass1"))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.True(t, nextCalled)
+	require.NoError(t, mock.ExpectationsWereMet(), "a successful Basic auth login must clear earlier failed attempts")
+}
+
+func TestAuthMiddleware_BasicAuthSuccessWithoutFailedAttempts(t *testing.T) {
+	server, mock := newMockServerWithAuth(t)
+	now := time.Now().UTC().Truncate(time.Second)
+
+	hash, err := auth.HashPassword("SecurePass1")
+	require.NoError(t, err)
+
+	mock.ExpectQuery("SELECT .+ FROM login_attempts").
+		WithArgs("testuser").
+		WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT .+ FROM users WHERE username").
+		WithArgs("testuser").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "password_hash", "role", "created_at", "updated_at"}).
+			AddRow(1, "testuser", hash, "admin", now, now))
+
+	rec, nextCalled := serveAuthMiddleware(server, userBasicAuthRequest("testuser", "SecurePass1"))
+
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.True(t, nextCalled)
+	require.NoError(t, mock.ExpectationsWereMet())
 }
