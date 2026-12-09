@@ -267,6 +267,33 @@ func PreservePeerDistribution(dst, src *PeerDistributionConfig) {
 	}
 }
 
+// RetainLocalSettings keeps the settings this satellite was started with when
+// the fetched config leaves them unset: the bring-your-own registry and its
+// credentials, direct delivery, SPIFFE and use_unsecure. A value in the fetched
+// config wins. These fields are omitted from the stored config when empty, so a
+// fetched config cannot switch them off.
+func RetainLocalSettings(remote *Config, local *AppConfig) {
+	if remote == nil || local == nil {
+		return
+	}
+	app := &remote.AppConfig
+	if local.BringOwnRegistry {
+		app.BringOwnRegistry = true
+	}
+	if app.BringOwnRegistry && app.LocalRegistryCredentials == (RegistryCredentials{}) {
+		app.LocalRegistryCredentials = local.LocalRegistryCredentials
+	}
+	if app.DirectDelivery == (DirectDeliveryConfig{}) {
+		app.DirectDelivery = local.DirectDelivery
+	}
+	if app.SPIFFE == (SPIFFEConfig{}) {
+		app.SPIFFE = local.SPIFFE
+	}
+	if local.UseUnsecure {
+		app.UseUnsecure = true
+	}
+}
+
 type AppConfig struct {
 	GroundControlURL          URL                    `json:"ground_control_url,omitempty"`
 	LogLevel                  string                 `json:"log_level,omitempty"`
