@@ -616,6 +616,8 @@ func (f *FetchAndReplicateStateProcess) reconcileRemoteConfig(
 
 		remoteConfig.StateConfig = f.cm.GetStateConfig()
 		remoteConfig.AppConfig.HarborRegistryURL = f.cm.GetHarborRegistryURL()
+		localApp := f.cm.GetAppConfig()
+		config.RetainLocalSettings(&remoteConfig, &localApp)
 		localPeers := f.cm.GetPeerDistributionConfig()
 		config.ApplyRetainedPeerTransport(&remoteConfig, localPeers, useUnsecure)
 		validatedRemoteConfig, warnings, err := config.ValidateAndEnforceDefaults(&remoteConfig, f.cm.DefaultGroundControlURL)

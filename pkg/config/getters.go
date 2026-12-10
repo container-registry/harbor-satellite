@@ -161,6 +161,14 @@ func (cm *ConfigManager) GetConfig() *Config {
 	return cm.config
 }
 
+// GetAppConfig returns a copy of the app config taken under the read lock.
+func (cm *ConfigManager) GetAppConfig() AppConfig {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+
+	return cm.config.AppConfig
+}
+
 func (cm *ConfigManager) GetTLSConfig() TLSConfig {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
