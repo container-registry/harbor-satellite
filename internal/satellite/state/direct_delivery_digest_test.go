@@ -14,6 +14,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/tarball"
+	"github.com/stretchr/testify/require"
 )
 
 func TestReproduce580MovedTag(t *testing.T) {
@@ -21,63 +22,37 @@ func TestReproduce580MovedTag(t *testing.T) {
 	defer server.Close()
 	host := strings.TrimPrefix(server.URL, "http://")
 	tag, err := name.NewTag(host+"/library/example:latest", name.Insecure)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+
 	configA, err := empty.Image.ConfigFile()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	configA.Config.Labels = map[string]string{"version": "A"}
 	first, err := mutate.ConfigFile(empty.Image, configA)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+
 	configB, err := empty.Image.ConfigFile()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	configB.Config.Labels = map[string]string{"version": "B"}
 	second, err := mutate.ConfigFile(empty.Image, configB)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := remote.Write(tag, first); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+
+	require.NoError(t, remote.Write(tag, first))
 	wanted, err := first.Digest()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	expectedConfig, err := first.ConfigName()
-	if err != nil {
-		t.Fatal(err)
-	}
-	secondConfig, err := second.ConfigName()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := remote.Write(tag, second); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	require.NoError(t, remote.Write(tag, second))
+
 	dir := t.TempDir()
 	entity := Entity{Repository: "library", Name: "example", Tag: "latest", Digest: wanted.String()}
 	deliverer := NewDirectDeliverer(dir, "", "", host, true)
-	if err := deliverer.Deliver(testContext(), []Entity{entity}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, deliverer.Deliver(testContext(), []Entity{entity}))
+
 	delivered, err := tarball.ImageFromPath(filepath.Join(dir, tarballFilename(entity)), &tag)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	actual, err := delivered.ConfigName()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("desired manifest=%s; expected A config=%s; B config=%s; delivered config=%s", wanted, expectedConfig, secondConfig, actual)
-	if actual != expectedConfig {
-		t.Fatalf("delivered image differs from desired image A")
-	}
+	require.NoError(t, err)
+	require.Equal(t, expectedConfig, actual, "the archive must contain image A after the tag moves to B")
 }
 
 func TestDirectDelivery580Cases(t *testing.T) {
