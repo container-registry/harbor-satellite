@@ -2,6 +2,7 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 
 	"github.com/rs/zerolog"
@@ -269,29 +270,36 @@ func PreservePeerDistribution(dst, src *PeerDistributionConfig) {
 
 // RetainLocalSettings keeps the settings this satellite was started with when
 // the fetched config leaves them unset: the bring-your-own registry and its
-// credentials, direct delivery, SPIFFE and use_unsecure. A value in the fetched
-// config wins. These fields are omitted from the stored config when empty, so a
-// fetched config cannot switch them off.
+// credentials, direct delivery, SPIFFE and use_unsecure. Each field is filled on
+// its own, and a value in the fetched config wins. These fields are omitted from
+// the stored config when empty, so a fetched config cannot switch them off.
 func RetainLocalSettings(remote *Config, local *AppConfig) {
 	if remote == nil || local == nil {
 		return
 	}
 	app := &remote.AppConfig
-	if local.BringOwnRegistry {
-		app.BringOwnRegistry = true
+	app.BringOwnRegistry = app.BringOwnRegistry || local.BringOwnRegistry
+	if app.BringOwnRegistry {
+		retainRegistryCredentials(&app.LocalRegistryCredentials, local.LocalRegistryCredentials)
 	}
-	if app.BringOwnRegistry && app.LocalRegistryCredentials == (RegistryCredentials{}) {
-		app.LocalRegistryCredentials = local.LocalRegistryCredentials
+	app.DirectDelivery.Enabled = app.DirectDelivery.Enabled || local.DirectDelivery.Enabled
+	app.DirectDelivery.ImageDir = cmp.Or(app.DirectDelivery.ImageDir, local.DirectDelivery.ImageDir)
+	app.SPIFFE.Enabled = app.SPIFFE.Enabled || local.SPIFFE.Enabled
+	app.SPIFFE.EndpointSocket = cmp.Or(app.SPIFFE.EndpointSocket, local.SPIFFE.EndpointSocket)
+	app.SPIFFE.ExpectedServerID = cmp.Or(app.SPIFFE.ExpectedServerID, local.SPIFFE.ExpectedServerID)
+	app.UseUnsecure = app.UseUnsecure || local.UseUnsecure
+}
+
+// retainRegistryCredentials fills the registry fields the fetched config left
+// empty. The username and password belong to the local URL, so they are not
+// carried over to a different registry.
+func retainRegistryCredentials(dst *RegistryCredentials, src RegistryCredentials) {
+	dst.URL = cmp.Or(dst.URL, src.URL)
+	if dst.URL != src.URL {
+		return
 	}
-	if app.DirectDelivery == (DirectDeliveryConfig{}) {
-		app.DirectDelivery = local.DirectDelivery
-	}
-	if app.SPIFFE == (SPIFFEConfig{}) {
-		app.SPIFFE = local.SPIFFE
-	}
-	if local.UseUnsecure {
-		app.UseUnsecure = true
-	}
+	dst.Username = cmp.Or(dst.Username, src.Username)
+	dst.Password = cmp.Or(dst.Password, src.Password)
 }
 
 type AppConfig struct {

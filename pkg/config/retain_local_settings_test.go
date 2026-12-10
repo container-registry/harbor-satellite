@@ -35,7 +35,8 @@ func TestRetainLocalSettings(t *testing.T) {
 	})
 
 	t.Run("fetched values win", func(t *testing.T) {
-		remote := &Config{AppConfig: AppConfig{
+		fetched := AppConfig{
+			UseUnsecure:      true,
 			BringOwnRegistry: true,
 			LocalRegistryCredentials: RegistryCredentials{
 				URL:      "http://other.example.com:5000",
@@ -43,15 +44,38 @@ func TestRetainLocalSettings(t *testing.T) {
 				Password: "other-password",
 			},
 			DirectDelivery: DirectDeliveryConfig{Enabled: true, ImageDir: "/other"},
-			SPIFFE:         SPIFFEConfig{Enabled: true, EndpointSocket: "unix:///other.sock"},
-		}}
+			SPIFFE:         SPIFFEConfig{Enabled: true, EndpointSocket: "unix:///other.sock", ExpectedServerID: "spiffe://other.org/gc"},
+		}
+		remote := &Config{AppConfig: fetched}
 		local := startupAppConfig()
-		fetched := remote.AppConfig
+		local.UseUnsecure = false
 
 		RetainLocalSettings(remote, &local)
 
-		fetched.UseUnsecure = true
 		require.Equal(t, fetched, remote.AppConfig)
+	})
+
+	t.Run("fills the fields a partial block omits", func(t *testing.T) {
+		local := startupAppConfig()
+		remote := &Config{AppConfig: AppConfig{
+			LocalRegistryCredentials: RegistryCredentials{URL: local.LocalRegistryCredentials.URL},
+			DirectDelivery:           DirectDeliveryConfig{Enabled: true},
+			SPIFFE:                   SPIFFEConfig{Enabled: true},
+		}}
+
+		RetainLocalSettings(remote, &local)
+
+		require.Equal(t, startupAppConfig(), remote.AppConfig)
+	})
+
+	t.Run("does not send local credentials to another registry", func(t *testing.T) {
+		local := startupAppConfig()
+		other := RegistryCredentials{URL: "http://other.example.com:5000"}
+		remote := &Config{AppConfig: AppConfig{LocalRegistryCredentials: other}}
+
+		RetainLocalSettings(remote, &local)
+
+		require.Equal(t, other, remote.AppConfig.LocalRegistryCredentials)
 	})
 
 	t.Run("does not turn on settings that were never set", func(t *testing.T) {
@@ -76,6 +100,9 @@ func TestRetainLocalSettings(t *testing.T) {
 // after it writes a Ground Control config that does not mention them and
 // reloads it from disk.
 func TestRetainLocalSettingsSurvivesWriteAndReload(t *testing.T) {
+	// ReloadConfig lets this variable override the stored use_unsecure.
+	t.Setenv("USE_UNSECURE", "")
+
 	dir := t.TempDir()
 	local := startupAppConfig()
 	cm, err := NewConfigManager(
