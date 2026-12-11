@@ -366,19 +366,22 @@ func TestUnauthorizedStoredTokenIsRemoved(t *testing.T) {
 
 func TestRejectedPasswordKeepsStoredToken(t *testing.T) {
 	tests := []struct {
-		name string
-		path string
-		args []string
+		name    string
+		path    string
+		message string
+		args    []string
 	}{
 		{
-			name: "wrong current password on own-password",
-			path: "/api/users/password",
-			args: []string{"update", "own-password"},
+			name:    "wrong current password on own-password",
+			path:    "/api/users/password",
+			message: "Current password is incorrect",
+			args:    []string{"update", "own-password"},
 		},
 		{
-			name: "wrong password on a second login",
-			path: "/login",
-			args: []string{"auth", "login", "--username", "admin"},
+			name:    "wrong password on a second login",
+			path:    "/login",
+			message: "Invalid credentials",
+			args:    []string{"auth", "login", "--username", "admin"},
 		},
 	}
 
@@ -399,7 +402,10 @@ func TestRejectedPasswordKeepsStoredToken(t *testing.T) {
 				switch {
 				case reject && request.URL.Path == test.path:
 					// The session token is still valid; only the password in the body was rejected.
+					writer.Header().Set("Content-Type", "application/json")
 					writer.WriteHeader(http.StatusUnauthorized)
+					_, err := fmt.Fprintf(writer, `{"message":%q,"code":401}`, test.message)
+					require.NoError(t, err)
 				case request.URL.Path == "/login":
 					writer.Header().Set("Content-Type", "application/json")
 					_, err := fmt.Fprintf(
@@ -432,6 +438,43 @@ func TestRejectedPasswordKeepsStoredToken(t *testing.T) {
 			require.NoError(t, err)
 		})
 	}
+}
+
+func TestRejectedSessionOnOwnPasswordClearsStoredToken(t *testing.T) {
+	require.NoError(t, os.RemoveAll(credentialsFile))
+	t.Setenv("GROUND_CONTROL_PASSWORD", "login-password")
+	t.Setenv("GROUND_CONTROL_CURRENT_PASSWORD", "current-password")
+	t.Setenv("GROUND_CONTROL_NEW_PASSWORD", "new-password")
+
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		switch request.URL.Path {
+		case "/login":
+			_, err := fmt.Fprintf(
+				writer,
+				`{"expires_at":%q,"token":"stored-token"}`,
+				time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+			)
+			require.NoError(t, err)
+		case "/api/users/password":
+			// The auth middleware rejects the session before the handler checks the password.
+			writer.WriteHeader(http.StatusUnauthorized)
+			_, err := writer.Write([]byte(`{"message":"Unauthorized","code":401}`))
+			require.NoError(t, err)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	_, err := execute(t, "--server", server.URL, "auth", "login", "--username", "admin")
+	require.NoError(t, err)
+
+	_, err = execute(t, "--server", server.URL, "update", "own-password")
+	require.ErrorContains(t, err, "401 Unauthorized")
+
+	_, err = execute(t, "--server", server.URL, "get", "users")
+	require.ErrorContains(t, err, "authentication token is required")
 }
 
 func TestSpireAgentFilterIsTrimmed(t *testing.T) {
