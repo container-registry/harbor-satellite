@@ -82,6 +82,23 @@ func TestLinuxDeviceIdentity_GetDiskSerial(t *testing.T) {
 	})
 }
 
+// TestLinuxDeviceIdentity_GetDiskSerial_MissingBlockDevPath is a regression test
+// for hosts where the block device directory is not exposed, such as restricted,
+// sandboxed or containerized CI environments. It points blockDevPath at a path
+// that does not exist rather than relying on the real /sys layout, so it behaves
+// the same on every Linux host.
+func TestLinuxDeviceIdentity_GetDiskSerial_MissingBlockDevPath(t *testing.T) {
+	d := &LinuxDeviceIdentity{
+		blockDevPath: filepath.Join(t.TempDir(), "missing-block-devices"),
+	}
+
+	serial, err := d.GetDiskSerial()
+
+	require.Empty(t, serial)
+	require.ErrorIs(t, err, ErrComponentUnavailable)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
 func TestLinuxDeviceIdentity_GetMachineID(t *testing.T) {
 	d := NewLinuxDeviceIdentity()
 
