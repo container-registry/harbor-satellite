@@ -74,5 +74,13 @@ func (t *RejectionTracker) Ack(upToID uint64) {
 	if idx == 0 {
 		return
 	}
-	t.entries = append(t.entries[:0], t.entries[idx:]...)
+	if idx == len(t.entries) {
+		clear(t.entries)
+		t.entries = nil
+		return
+	}
+
+	remaining := copy(t.entries, t.entries[idx:])
+	clear(t.entries[remaining:])
+	t.entries = t.entries[:remaining]
 }

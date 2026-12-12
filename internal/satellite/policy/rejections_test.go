@@ -32,3 +32,24 @@ func TestRejectionTrackerCapAndAck(t *testing.T) {
 	empty, _ := tracker.Snapshot()
 	require.Nil(t, empty)
 }
+
+func TestRejectionTrackerAckReleasesBackingArray(t *testing.T) {
+	tracker := NewRejectionTracker(4)
+	tracker.Record(RejectedPull{Image: "a/img:1", UserAgent: "agent-1"})
+	tracker.Record(RejectedPull{Image: "b/img:2", UserAgent: "agent-2"})
+	_, firstUpTo := tracker.Snapshot()
+
+	tracker.Record(RejectedPull{Image: "c/img:3", UserAgent: "agent-3"})
+	tracker.Ack(firstUpTo)
+
+	// Tail slots beyond len must be zeroed so GC can reclaim strings.
+	full := tracker.entries[:cap(tracker.entries)]
+	for i := len(tracker.entries); i < len(full); i++ {
+		require.Zero(t, full[i])
+	}
+
+	// Full ack must release the backing array entirely.
+	_, allUpTo := tracker.Snapshot()
+	tracker.Ack(allUpTo)
+	require.Nil(t, tracker.entries)
+}
