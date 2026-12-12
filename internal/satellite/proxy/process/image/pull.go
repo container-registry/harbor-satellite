@@ -10,9 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/container-registry/harbor-satellite/internal/satellite/policy"
 	proxy "github.com/container-registry/harbor-satellite/internal/satellite/proxy"
 	"github.com/container-registry/harbor-satellite/internal/satellite/store"
+	"github.com/container-registry/harbor-satellite/internal/shared/logger"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/rs/zerolog"
 	"golang.org/x/sync/singleflight"
 	"oras.land/oras-go/v2/errdef"
 )
@@ -27,13 +30,38 @@ type pullHandler struct {
 	mode         proxy.Mode
 	localStore   store.Store
 	remoteStore  store.Store
+	policy       *policy.Evaluator
+	rejections   *policy.RejectionTracker
 	operations   singleflight.Group
+}
+
+type PullOption func(*pullHandler)
+
+func WithPolicy(evaluator *policy.Evaluator) PullOption {
+	return func(h *pullHandler) {
+		h.policy = evaluator
+	}
+}
+
+func WithRejectionTracker(tracker *policy.RejectionTracker) PullOption {
+	return func(h *pullHandler) {
+		h.rejections = tracker
+	}
+}
+
+type policyDeniedError struct {
+	imageRef string
+	decision policy.Decision
+}
+
+func (e *policyDeniedError) Error() string {
+	return fmt.Sprintf("image pull denied by proxy policy: %s", e.decision.Reason)
 }
 
 // NewPull serves retained content from localStore and fills it from remoteStore
 // on a miss. The shared operation returns only an immutable descriptor; every
 // HTTP request opens and streams its own reader after the flight completes.
-func NewPull(lifecycleCtx context.Context, mode proxy.Mode, localStore, remoteStore store.Store) (proxy.HandlerFunc, error) {
+func NewPull(lifecycleCtx context.Context, mode proxy.Mode, localStore, remoteStore store.Store, opts ...PullOption) (proxy.HandlerFunc, error) {
 	if lifecycleCtx == nil {
 		return nil, errors.New("image.NewPull: lifecycle context is required")
 	}
@@ -42,6 +70,11 @@ func NewPull(lifecycleCtx context.Context, mode proxy.Mode, localStore, remoteSt
 		mode:         mode,
 		localStore:   localStore,
 		remoteStore:  remoteStore,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(handler)
+		}
 	}
 	return handler.handle, nil
 }
@@ -90,6 +123,12 @@ func (p *pullHandler) handle(request *proxy.Request) error {
 		if !p.mode.AllowsUpstreamPull() {
 			return nil, err
 		}
+		if p.policy != nil {
+			ref := imageRefFor(artifact)
+			if decision := p.policy.Evaluate(ref); !decision.Allowed {
+				return nil, &policyDeniedError{imageRef: ref, decision: decision}
+			}
+		}
 		if metadataOnly {
 			return p.remoteStore.Pull(fillCtx, artifact, resource)
 		}
@@ -107,6 +146,11 @@ func (p *pullHandler) handle(request *proxy.Request) error {
 	case operationResult = <-resultChannel:
 	}
 	if operationResult.Err != nil {
+		var deniedErr *policyDeniedError
+		if errors.As(operationResult.Err, &deniedErr) {
+			p.recordRejection(request, deniedErr)
+			return proxy.NewError(proxy.ErrorCodeDenied, deniedErr.Error(), nil)
+		}
 		return mapPullError(resource, operationResult.Err)
 	}
 	descriptor, ok := operationResult.Val.(ocispec.Descriptor)
@@ -168,6 +212,46 @@ func pullArtifactFor(request *proxy.Request) (
 		)
 	}
 	return store.Artifact{}, 0, "", errors.New("proxy image pull operation is invalid")
+}
+
+func imageRefFor(artifact store.Artifact) string {
+	if artifact.Tag != "" {
+		return artifact.Name + ":" + artifact.Tag
+	}
+	if artifact.Digest != "" {
+		return artifact.Name + "@" + artifact.Digest
+	}
+	return artifact.Name
+}
+
+func (p *pullHandler) recordRejection(request *proxy.Request, denied *policyDeniedError) {
+	now := time.Now().UTC()
+	httpReq := request.HTTPRequest()
+
+	if p.rejections != nil {
+		p.rejections.Record(policy.RejectedPull{
+			Image:          denied.imageRef,
+			Reason:         denied.decision.Reason,
+			MatchedPattern: denied.decision.MatchedPattern,
+			ClientIP:       httpReq.RemoteAddr,
+			UserAgent:      httpReq.UserAgent(),
+			Timestamp:      now,
+		})
+	}
+
+	log, ok := p.lifecycleCtx.Value(logger.LoggerKey).(*zerolog.Logger)
+	if !ok || log == nil {
+		return
+	}
+
+	log.Warn().
+		Time("timestamp", now).
+		Str("image", denied.imageRef).
+		Str("reason", denied.decision.Reason).
+		Str("matched_pattern", denied.decision.MatchedPattern).
+		Str("client_ip", httpReq.RemoteAddr).
+		Str("user_agent", httpReq.UserAgent()).
+		Msg("proxy pull rejected by policy")
 }
 
 func pullKey(resource store.PullResource, repository, identifier string) string {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"strings"
 	"time"
 
@@ -66,6 +67,10 @@ func ValidateAndEnforceDefaults(config *Config, defaultGroundControlURL string) 
 	warnings = append(warnings, validateRegistryFallbackConfig(config)...)
 
 	if err := validateAndEnforcePeerDistribution(config); err != nil {
+		return nil, warnings, err
+	}
+
+	if err := enforceProxyPolicy(config); err != nil {
 		return nil, warnings, err
 	}
 
@@ -489,4 +494,48 @@ func validateTLSConfig(tls *TLSConfig) ([]string, error) {
 	}
 
 	return warnings, nil
+}
+
+func normalizeProxyPolicyAction(action ProxyPolicyAction) ProxyPolicyAction {
+	return ProxyPolicyAction(strings.ToLower(strings.TrimSpace(string(action))))
+}
+
+func validateProxyPolicyRule(rule *ProxyPolicyRule, index int) error {
+	rule.Pattern = strings.TrimSpace(rule.Pattern)
+	rule.Action = normalizeProxyPolicyAction(rule.Action)
+
+	if rule.Pattern == "" {
+		return fmt.Errorf("proxy_policy.rules[%d].pattern must not be empty", index)
+	}
+	if _, err := path.Match(rule.Pattern, ""); err != nil {
+		return fmt.Errorf("proxy_policy.rules[%d].pattern %q is invalid: %w", index, rule.Pattern, err)
+	}
+	if rule.Action != ProxyPolicyActionAllow && rule.Action != ProxyPolicyActionDeny {
+		return fmt.Errorf("proxy_policy.rules[%d].action %q is invalid (expected allow|deny)", index, rule.Action)
+	}
+
+	return nil
+}
+
+func enforceProxyPolicy(cfg *Config) error {
+	p := &cfg.AppConfig.ProxyPolicy
+	if p.Default == "" && len(p.Rules) == 0 {
+		return nil
+	}
+
+	p.Default = normalizeProxyPolicyAction(p.Default)
+	if p.Default == "" {
+		p.Default = ProxyPolicyActionDeny
+	}
+	if p.Default != ProxyPolicyActionAllow && p.Default != ProxyPolicyActionDeny {
+		return fmt.Errorf("proxy_policy.default %q is invalid (expected allow|deny)", p.Default)
+	}
+
+	for i := range p.Rules {
+		if err := validateProxyPolicyRule(&p.Rules[i], i); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }

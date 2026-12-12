@@ -6,6 +6,7 @@ import (
 
 	runtime "github.com/container-registry/harbor-satellite/internal/satellite/container_runtime"
 	"github.com/container-registry/harbor-satellite/internal/satellite/events"
+	"github.com/container-registry/harbor-satellite/internal/satellite/policy"
 	"github.com/container-registry/harbor-satellite/internal/satellite/scheduler"
 	"github.com/container-registry/harbor-satellite/internal/satellite/state"
 	"github.com/container-registry/harbor-satellite/internal/satellite/store"
@@ -24,12 +25,18 @@ type Satellite struct {
 	eventscheduler   *events.EventScheduler
 	localStore       store.Store
 	remoteStore      store.Store
+	rejectionTracker *policy.RejectionTracker
 }
 
 // SetStores supplies the same local and Harbor stores used by the proxy.
 func (s *Satellite) SetStores(localStore, remoteStore store.Store) {
 	s.localStore = localStore
 	s.remoteStore = remoteStore
+}
+
+// SetRejectionTracker supplies the proxy policy rejection tracker for heartbeats.
+func (s *Satellite) SetRejectionTracker(tracker *policy.RejectionTracker) {
+	s.rejectionTracker = tracker
 }
 
 func NewSatellite(cm *config.ConfigManager, criResults []runtime.CRIConfigResult, stateFilePath, storeRoot, desiredStateFile string, jq *events.EventScheduler) *Satellite {
@@ -104,6 +111,9 @@ func (s *Satellite) Run(ctx context.Context) error {
 	statusReportProcess := state.NewStatusReportingProcess(s.cm, s.eventscheduler)
 	if len(s.criResults) > 0 {
 		statusReportProcess.SetPendingCRIResults(s.criResults)
+	}
+	if s.rejectionTracker != nil {
+		statusReportProcess.SetRejectionTracker(s.rejectionTracker)
 	}
 	statusScheduler, err := scheduler.NewSchedulerWithInterval(
 		s.cm.GetHeartbeatInterval(),

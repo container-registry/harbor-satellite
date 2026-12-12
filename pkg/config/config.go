@@ -89,6 +89,23 @@ type SyslogAuditFile struct {
 	Compress   *bool `json:"compress,omitempty"`
 }
 
+type ProxyPolicyRule struct {
+	Pattern string            `json:"pattern"`
+	Action  ProxyPolicyAction `json:"action"`
+}
+
+type ProxyPolicyConfig struct {
+	Default ProxyPolicyAction `json:"default,omitempty"`
+	Rules   []ProxyPolicyRule `json:"rules,omitempty"`
+}
+
+type ProxyPolicyAction string
+
+const (
+	ProxyPolicyActionAllow ProxyPolicyAction = "allow"
+	ProxyPolicyActionDeny  ProxyPolicyAction = "deny"
+)
+
 // EnabledOrDefault reports whether the syslog transport should run. An omitted
 // field (nil) defaults to true so existing configs keep syslog on; only an
 // explicit false turns it off.
@@ -285,6 +302,7 @@ type AppConfig struct {
 	DirectDelivery            DirectDeliveryConfig   `json:"direct_delivery,omitempty"`
 	Audit                     AuditConfig            `json:"audit,omitempty"`
 	PeerDistribution          PeerDistributionConfig `json:"peer_distribution,omitzero"`
+	ProxyPolicy               ProxyPolicyConfig      `json:"proxy_policy,omitzero"`
 }
 
 type StateConfig struct {
