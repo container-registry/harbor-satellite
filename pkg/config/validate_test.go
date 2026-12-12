@@ -1151,53 +1151,50 @@ func TestApplyRetainedPeerTransport(t *testing.T) {
 }
 
 func TestEnforceProxyPolicy(t *testing.T) {
+	omitted, _, err := ValidateAndEnforceDefaults(&Config{
+		AppConfig: AppConfig{GroundControlURL: URL(DefaultGroundControlURL)},
+	}, DefaultGroundControlURL)
+	require.NoError(t, err)
+	require.Empty(t, omitted.AppConfig.ProxyPolicy.Default)
+	require.Empty(t, omitted.AppConfig.ProxyPolicy.Rules)
+
+	normalized, _, err := ValidateAndEnforceDefaults(&Config{
+		AppConfig: AppConfig{
+			GroundControlURL: URL(DefaultGroundControlURL),
+			ProxyPolicy: ProxyPolicyConfig{
+				Rules: []ProxyPolicyRule{{Pattern: " library/* ", Action: " ALLOW "}},
+			},
+		},
+	}, DefaultGroundControlURL)
+	require.NoError(t, err)
+	require.Equal(t, ProxyPolicyActionDeny, normalized.AppConfig.ProxyPolicy.Default)
+	require.Equal(t, []ProxyPolicyRule{{Pattern: "library/*", Action: ProxyPolicyActionAllow}}, normalized.AppConfig.ProxyPolicy.Rules)
+}
+
+func TestEnforceProxyPolicyErrors(t *testing.T) {
 	tests := []struct {
-		name        string
-		policy      ProxyPolicyConfig
-		wantDefault ProxyPolicyAction
-		wantRules   []ProxyPolicyRule
-		wantErr     string
+		name    string
+		policy  ProxyPolicyConfig
+		wantErr string
 	}{
-		{
-			name:   "omitted policy is no-op",
-			policy: ProxyPolicyConfig{},
-		},
-		{
-			name: "empty default becomes deny and normalizes fields",
-			policy: ProxyPolicyConfig{
-				Rules: []ProxyPolicyRule{
-					{Pattern: " library/* ", Action: " ALLOW "},
-				},
-			},
-			wantDefault: ProxyPolicyActionDeny,
-			wantRules: []ProxyPolicyRule{
-				{Pattern: "library/*", Action: ProxyPolicyActionAllow},
-			},
-		},
 		{
 			name:    "invalid default fails",
 			policy:  ProxyPolicyConfig{Default: "block"},
 			wantErr: "proxy_policy.default",
 		},
 		{
-			name: "empty rule pattern fails",
-			policy: ProxyPolicyConfig{
-				Rules: []ProxyPolicyRule{{Pattern: "   ", Action: ProxyPolicyActionAllow}},
-			},
+			name:    "empty rule pattern fails",
+			policy:  ProxyPolicyConfig{Rules: []ProxyPolicyRule{{Pattern: "   ", Action: ProxyPolicyActionAllow}}},
 			wantErr: "pattern must not be empty",
 		},
 		{
-			name: "malformed glob pattern fails",
-			policy: ProxyPolicyConfig{
-				Rules: []ProxyPolicyRule{{Pattern: "library/[bad", Action: ProxyPolicyActionAllow}},
-			},
+			name:    "malformed glob pattern fails",
+			policy:  ProxyPolicyConfig{Rules: []ProxyPolicyRule{{Pattern: "library/[bad", Action: ProxyPolicyActionAllow}}},
 			wantErr: "is invalid",
 		},
 		{
-			name: "invalid rule action fails",
-			policy: ProxyPolicyConfig{
-				Rules: []ProxyPolicyRule{{Pattern: "library/*", Action: "drop"}},
-			},
+			name:    "invalid rule action fails",
+			policy:  ProxyPolicyConfig{Rules: []ProxyPolicyRule{{Pattern: "library/*", Action: "drop"}}},
 			wantErr: "action",
 		},
 	}
@@ -1210,16 +1207,8 @@ func TestEnforceProxyPolicy(t *testing.T) {
 					ProxyPolicy:      tc.policy,
 				},
 			}
-
-			validated, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
-				return
-			}
-
-			require.NoError(t, err)
-			require.Equal(t, tc.wantDefault, validated.AppConfig.ProxyPolicy.Default)
-			require.Equal(t, tc.wantRules, validated.AppConfig.ProxyPolicy.Rules)
+			_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 }

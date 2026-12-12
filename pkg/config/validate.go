@@ -507,8 +507,10 @@ func validateProxyPolicyRule(rule *ProxyPolicyRule, index int) error {
 	if rule.Pattern == "" {
 		return fmt.Errorf("proxy_policy.rules[%d].pattern must not be empty", index)
 	}
-	if _, err := path.Match(rule.Pattern, ""); err != nil {
-		return fmt.Errorf("proxy_policy.rules[%d].pattern %q is invalid: %w", index, rule.Pattern, err)
+	for _, segment := range strings.Split(rule.Pattern, "/") {
+		if _, err := path.Match(segment, ""); err != nil {
+			return fmt.Errorf("proxy_policy.rules[%d].pattern %q is invalid: %w", index, rule.Pattern, err)
+		}
 	}
 	if rule.Action != ProxyPolicyActionAllow && rule.Action != ProxyPolicyActionDeny {
 		return fmt.Errorf("proxy_policy.rules[%d].action %q is invalid (expected allow|deny)", index, rule.Action)

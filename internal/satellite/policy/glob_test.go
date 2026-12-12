@@ -25,3 +25,17 @@ func TestMatchPatternDoubleStar(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, ok)
 }
+
+func TestMatchPatternDigest(t *testing.T) {
+	ok, err := MatchPattern("library/nginx@sha256:aaa", "library/nginx@sha256:aaa")
+	require.NoError(t, err)
+	require.True(t, ok)
+
+	ok, err = MatchPattern("library/nginx@sha256:aaa", "library/nginx@sha256:bbb")
+	require.NoError(t, err)
+	require.False(t, ok)
+
+	ok, err = MatchPattern("library/nginx@sha256:aaa", "library/nginx:latest")
+	require.NoError(t, err)
+	require.False(t, ok)
+}

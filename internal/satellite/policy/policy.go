@@ -17,10 +17,11 @@ type Decision struct {
 }
 
 type rule struct {
-	raw        string
-	repoParts  []string
-	tagPattern string
-	action     config.ProxyPolicyAction
+	raw           string
+	repoParts     []string
+	tagPattern    string
+	digestPattern string
+	action        config.ProxyPolicyAction
 }
 
 type ruleTable struct {
@@ -44,19 +45,22 @@ func parseRule(raw config.ProxyPolicyRule) (rule, error) {
 	if pattern == "" {
 		return rule{}, errors.New("policy rule pattern must not be empty")
 	}
-	if _, err := path.Match(pattern, ""); err != nil {
-		return rule{}, fmt.Errorf("invalid pattern %q: %w", pattern, err)
+	for _, segment := range strings.Split(pattern, "/") {
+		if _, err := path.Match(segment, ""); err != nil {
+			return rule{}, fmt.Errorf("invalid pattern %q: %w", pattern, err)
+		}
 	}
 	if action != config.ProxyPolicyActionAllow && action != config.ProxyPolicyActionDeny {
 		return rule{}, fmt.Errorf("invalid action %q", action)
 	}
 
-	repo, tag := splitImageRef(pattern)
+	repo, tag, digest := splitImageRef(pattern)
 	return rule{
-		raw:        pattern,
-		repoParts:  strings.Split(repo, "/"),
-		tagPattern: tag,
-		action:     action,
+		raw:           pattern,
+		repoParts:     strings.Split(repo, "/"),
+		tagPattern:    tag,
+		digestPattern: digest,
+		action:        action,
 	}, nil
 }
 
@@ -108,20 +112,29 @@ func (e *Evaluator) Reload(cfg config.ProxyPolicyConfig) error {
 	return nil
 }
 
-func (r rule) matches(refRepoParts []string, refTag string) bool {
+func (r rule) matches(refRepoParts []string, refTag, refDigest string) bool {
 	matchedRepo, err := matchSegments(r.repoParts, refRepoParts)
 	if err != nil || !matchedRepo {
 		return false
 	}
-	if r.tagPattern == "" {
-		return true
+	if r.tagPattern != "" {
+		if refTag == "" {
+			return false
+		}
+		ok, err := path.Match(r.tagPattern, refTag)
+		if err != nil || !ok {
+			return false
+		}
 	}
-	if refTag == "" {
-		return false
+	if r.digestPattern != "" {
+		if refDigest == "" {
+			return false
+		}
+		ok, err := path.Match(r.digestPattern, refDigest)
+		return err == nil && ok
 	}
 
-	ok, err := path.Match(r.tagPattern, refTag)
-	return err == nil && ok
+	return true
 }
 
 func (e *Evaluator) Evaluate(imageRef string) Decision {
@@ -130,11 +143,11 @@ func (e *Evaluator) Evaluate(imageRef string) Decision {
 		return Decision{Allowed: true, Reason: "no proxy policy configured"}
 	}
 
-	refRepo, refTag := splitImageRef(imageRef)
+	refRepo, refTag, refDigest := splitImageRef(imageRef)
 	refRepoParts := strings.Split(refRepo, "/")
 
 	for _, r := range table.rules {
-		if !r.matches(refRepoParts, refTag) {
+		if !r.matches(refRepoParts, refTag, refDigest) {
 			continue
 		}
 		return Decision{

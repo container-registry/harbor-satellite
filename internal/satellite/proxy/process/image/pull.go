@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -216,6 +217,9 @@ func pullArtifactFor(request *proxy.Request) (
 
 func imageRefFor(artifact store.Artifact) string {
 	if artifact.Tag != "" {
+		if strings.Contains(artifact.Tag, ":") {
+			return artifact.Name + "@" + artifact.Tag
+		}
 		return artifact.Name + ":" + artifact.Tag
 	}
 	if artifact.Digest != "" {
@@ -224,16 +228,25 @@ func imageRefFor(artifact store.Artifact) string {
 	return artifact.Name
 }
 
+func clientIPFrom(remoteAddr string) string {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		return remoteAddr
+	}
+	return host
+}
+
 func (p *pullHandler) recordRejection(request *proxy.Request, denied *policyDeniedError) {
 	now := time.Now().UTC()
 	httpReq := request.HTTPRequest()
+	clientIP := clientIPFrom(httpReq.RemoteAddr)
 
 	if p.rejections != nil {
 		p.rejections.Record(policy.RejectedPull{
 			Image:          denied.imageRef,
 			Reason:         denied.decision.Reason,
 			MatchedPattern: denied.decision.MatchedPattern,
-			ClientIP:       httpReq.RemoteAddr,
+			ClientIP:       clientIP,
 			UserAgent:      httpReq.UserAgent(),
 			Timestamp:      now,
 		})
@@ -249,7 +262,7 @@ func (p *pullHandler) recordRejection(request *proxy.Request, denied *policyDeni
 		Str("image", denied.imageRef).
 		Str("reason", denied.decision.Reason).
 		Str("matched_pattern", denied.decision.MatchedPattern).
-		Str("client_ip", httpReq.RemoteAddr).
+		Str("client_ip", clientIP).
 		Str("user_agent", httpReq.UserAgent()).
 		Msg("proxy pull rejected by policy")
 }

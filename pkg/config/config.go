@@ -99,6 +99,18 @@ type ProxyPolicyConfig struct {
 	Rules   []ProxyPolicyRule `json:"rules,omitempty"`
 }
 
+func (p ProxyPolicyConfig) Equal(other ProxyPolicyConfig) bool {
+	if p.Default != other.Default || len(p.Rules) != len(other.Rules) {
+		return false
+	}
+	for i := range p.Rules {
+		if p.Rules[i] != other.Rules[i] {
+			return false
+		}
+	}
+	return true
+}
+
 type ProxyPolicyAction string
 
 const (

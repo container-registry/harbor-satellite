@@ -118,8 +118,9 @@ func (s *StatusReportingProcess) Execute(ctx context.Context) error {
 	rejectionTracker := s.rejectionTracker
 	s.mu.Unlock()
 
+	var rejectedUpTo uint64
 	if rejectionTracker != nil {
-		req.RejectedPulls = rejectionTracker.Drain()
+		req.RejectedPulls, rejectedUpTo = rejectionTracker.Snapshot()
 	}
 
 	var registryURL string
@@ -152,6 +153,9 @@ func (s *StatusReportingProcess) Execute(ctx context.Context) error {
 		s.criReported = true
 		s.pendingCRI = nil
 		s.mu.Unlock()
+	}
+	if rejectionTracker != nil && rejectedUpTo > 0 {
+		rejectionTracker.Ack(rejectedUpTo)
 	}
 
 	log.Info().Str("satellite", satelliteName).Msg("Status report sent successfully")

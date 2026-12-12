@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -303,8 +304,14 @@ func TestExecute_PostsHeartbeatToSatellitesSync(t *testing.T) {
 }
 
 func TestExecute_ReportsRejectedPulls(t *testing.T) {
+	var failFirst atomic.Bool
+	failFirst.Store(true)
 	var received StatusReportParams
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if failFirst.Swap(false) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&received))
 		w.WriteHeader(http.StatusOK)
 		_, err := w.Write([]byte(`{"events":[]}`))
@@ -316,7 +323,7 @@ func TestExecute_ReportsRejectedPulls(t *testing.T) {
 	tracker.Record(policy.RejectedPull{
 		Image:     "untrusted/nginx:latest",
 		Reason:    "default policy (deny)",
-		ClientIP:  "127.0.0.1:43210",
+		ClientIP:  "127.0.0.1",
 		Timestamp: time.Now().UTC(),
 	})
 
@@ -324,9 +331,15 @@ func TestExecute_ReportsRejectedPulls(t *testing.T) {
 	p := &StatusReportingProcess{name: "test", mu: &sync.Mutex{}, cm: cm}
 	p.SetRejectionTracker(tracker)
 
+	// Failed heartbeat retains rejections for retry.
+	require.Error(t, p.Execute(testContext()))
+	pending, _ := tracker.Snapshot()
+	require.Len(t, pending, 1)
+
+	// Successful heartbeat delivers and acknowledges rejections.
 	require.NoError(t, p.Execute(testContext()))
 	require.Len(t, received.RejectedPulls, 1)
 	require.Equal(t, "untrusted/nginx:latest", received.RejectedPulls[0].Image)
-	require.Equal(t, "127.0.0.1:43210", received.RejectedPulls[0].ClientIP)
-	require.Nil(t, tracker.Drain())
+	remaining, _ := tracker.Snapshot()
+	require.Nil(t, remaining)
 }
