@@ -13,6 +13,7 @@ import (
 
 	runtime "github.com/container-registry/harbor-satellite/internal/satellite/container_runtime"
 	"github.com/container-registry/harbor-satellite/internal/satellite/events"
+	"github.com/container-registry/harbor-satellite/internal/satellite/policy"
 	"github.com/container-registry/harbor-satellite/internal/shared/logger"
 	"github.com/container-registry/harbor-satellite/internal/shared/spiffe"
 	"github.com/container-registry/harbor-satellite/internal/shared/utils"
@@ -22,14 +23,15 @@ import (
 const StatusReportRoute = "satellites/sync"
 
 type StatusReportingProcess struct {
-	name           string
-	isRunning      bool
-	mu             *sync.Mutex
-	cm             *config.ConfigManager
-	spiffeClient   *spiffe.Client
-	pendingCRI     []runtime.CRIConfigResult
-	eventScheduler *events.EventScheduler
-	criReported    bool
+	name             string
+	isRunning        bool
+	mu               *sync.Mutex
+	cm               *config.ConfigManager
+	spiffeClient     *spiffe.Client
+	pendingCRI       []runtime.CRIConfigResult
+	rejectionTracker *policy.RejectionTracker
+	eventScheduler   *events.EventScheduler
+	criReported      bool
 }
 
 type StatusReportResponse struct {
@@ -64,6 +66,13 @@ func (s *StatusReportingProcess) SetPendingCRIResults(results []runtime.CRIConfi
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pendingCRI = results
+}
+
+// SetRejectionTracker attaches the proxy policy rejection tracker drained into each heartbeat.
+func (s *StatusReportingProcess) SetRejectionTracker(tracker *policy.RejectionTracker) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rejectionTracker = tracker
 }
 
 func (s *StatusReportingProcess) Execute(ctx context.Context) error {
@@ -106,7 +115,13 @@ func (s *StatusReportingProcess) Execute(ctx context.Context) error {
 		req.Activity = formatCRIActivity(s.pendingCRI)
 		log.Info().Str("activity", req.Activity).Msg("Reporting CRI config results")
 	}
+	rejectionTracker := s.rejectionTracker
 	s.mu.Unlock()
+
+	var rejectedUpTo uint64
+	if rejectionTracker != nil {
+		req.RejectedPulls, rejectedUpTo = rejectionTracker.Snapshot()
+	}
 
 	var registryURL string
 	if s.cm.GetOwnRegistry() {
@@ -138,6 +153,9 @@ func (s *StatusReportingProcess) Execute(ctx context.Context) error {
 		s.criReported = true
 		s.pendingCRI = nil
 		s.mu.Unlock()
+	}
+	if rejectionTracker != nil && rejectedUpTo > 0 {
+		rejectionTracker.Ack(rejectedUpTo)
 	}
 
 	log.Info().Str("satellite", satelliteName).Msg("Status report sent successfully")

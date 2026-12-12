@@ -1150,6 +1150,69 @@ func TestApplyRetainedPeerTransport(t *testing.T) {
 	})
 }
 
+func TestEnforceProxyPolicy(t *testing.T) {
+	omitted, _, err := ValidateAndEnforceDefaults(&Config{
+		AppConfig: AppConfig{GroundControlURL: URL(DefaultGroundControlURL)},
+	}, DefaultGroundControlURL)
+	require.NoError(t, err)
+	require.Empty(t, omitted.AppConfig.ProxyPolicy.Default)
+	require.Empty(t, omitted.AppConfig.ProxyPolicy.Rules)
+
+	normalized, _, err := ValidateAndEnforceDefaults(&Config{
+		AppConfig: AppConfig{
+			GroundControlURL: URL(DefaultGroundControlURL),
+			ProxyPolicy: ProxyPolicyConfig{
+				Rules: []ProxyPolicyRule{{Pattern: " library/* ", Action: " ALLOW "}},
+			},
+		},
+	}, DefaultGroundControlURL)
+	require.NoError(t, err)
+	require.Equal(t, ProxyPolicyActionDeny, normalized.AppConfig.ProxyPolicy.Default)
+	require.Equal(t, []ProxyPolicyRule{{Pattern: "library/*", Action: ProxyPolicyActionAllow}}, normalized.AppConfig.ProxyPolicy.Rules)
+}
+
+func TestEnforceProxyPolicyErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		policy  ProxyPolicyConfig
+		wantErr string
+	}{
+		{
+			name:    "invalid default fails",
+			policy:  ProxyPolicyConfig{Default: "block"},
+			wantErr: "proxy_policy.default",
+		},
+		{
+			name:    "empty rule pattern fails",
+			policy:  ProxyPolicyConfig{Rules: []ProxyPolicyRule{{Pattern: "   ", Action: ProxyPolicyActionAllow}}},
+			wantErr: "pattern must not be empty",
+		},
+		{
+			name:    "malformed glob pattern fails",
+			policy:  ProxyPolicyConfig{Rules: []ProxyPolicyRule{{Pattern: "library/[bad", Action: ProxyPolicyActionAllow}}},
+			wantErr: "is invalid",
+		},
+		{
+			name:    "invalid rule action fails",
+			policy:  ProxyPolicyConfig{Rules: []ProxyPolicyRule{{Pattern: "library/*", Action: "drop"}}},
+			wantErr: "action",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{
+				AppConfig: AppConfig{
+					GroundControlURL: URL(DefaultGroundControlURL),
+					ProxyPolicy:      tc.policy,
+				},
+			}
+			_, _, err := ValidateAndEnforceDefaults(cfg, DefaultGroundControlURL)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
 func omittedRemoteConfig(t *testing.T) Config {
 	t.Helper()
 	var remote Config

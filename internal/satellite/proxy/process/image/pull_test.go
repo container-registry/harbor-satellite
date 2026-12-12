@@ -14,9 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/container-registry/harbor-satellite/internal/satellite/policy"
 	"github.com/container-registry/harbor-satellite/internal/satellite/proxy"
 	"github.com/container-registry/harbor-satellite/internal/satellite/proxy/process/image"
 	"github.com/container-registry/harbor-satellite/internal/satellite/store"
+	"github.com/container-registry/harbor-satellite/pkg/config"
 	"github.com/google/go-containerregistry/pkg/registry"
 	digest "github.com/opencontainers/go-digest"
 	specs "github.com/opencontainers/image-spec/specs-go"
@@ -511,3 +513,62 @@ func (writer *observingResponseWriter) bytes() []byte {
 }
 
 var _ store.Store = (*fakeStore)(nil)
+
+func TestPullProxyPolicy(t *testing.T) {
+	payload := []byte(`{"schemaVersion":2}`)
+	desc := descriptorFor(ocispec.MediaTypeImageManifest, payload)
+	eval, err := policy.NewEvaluator(config.ProxyPolicyConfig{
+		Default: config.ProxyPolicyActionDeny,
+		Rules:   []config.ProxyPolicyRule{{Pattern: "library/*", Action: config.ProxyPolicyActionAllow}},
+	})
+	require.NoError(t, err)
+
+	var replicated atomic.Bool
+	local := &fakeStore{
+		pull: func(_ context.Context, a store.Artifact, _ store.PullResource, _ int32) (ocispec.Descriptor, error) {
+			if a.Name == "preloaded/app" || (a.Name == "library/nginx" && replicated.Load()) {
+				return desc, nil
+			}
+			return ocispec.Descriptor{}, errdef.ErrNotFound
+		},
+		fetch: func(context.Context, store.Artifact, ocispec.Descriptor) (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(payload)), nil
+		},
+		replicate: func(context.Context, store.Store, []store.Artifact) error {
+			replicated.Store(true)
+			return nil
+		},
+	}
+	remote := &fakeStore{
+		pull: func(context.Context, store.Artifact, store.PullResource, int32) (ocispec.Descriptor, error) {
+			return desc, nil
+		},
+	}
+
+	tracker := policy.NewRejectionTracker(10)
+	pullFn, err := image.NewPull(context.Background(), proxy.ModeProxy, local, remote, image.WithPolicy(eval), image.WithRejectionTracker(tracker))
+	require.NoError(t, err)
+	handler := proxy.New(pullFn).Handler()
+
+	// Denied image returns 403 DENIED without touching upstream and strips port from client_ip.
+	req := httptest.NewRequest(http.MethodGet, "/v2/untrusted/app/manifests/latest", nil)
+	req.RemoteAddr = "10.0.0.5:43210"
+	denied := httptest.NewRecorder()
+	handler.ServeHTTP(denied, req)
+	require.Equal(t, http.StatusForbidden, denied.Code)
+	require.Contains(t, denied.Body.String(), string(proxy.ErrorCodeDenied))
+	require.Equal(t, int32(0), local.replicateCalls.Load())
+	rejections, _ := tracker.Snapshot()
+	require.Len(t, rejections, 1)
+	require.Equal(t, "untrusted/app:latest", rejections[0].Image)
+	require.Equal(t, "10.0.0.5", rejections[0].ClientIP)
+
+	// Allowed cache miss replicates from upstream and returns 200.
+	allowed := serve(handler, http.MethodGet, "/v2/library/nginx/manifests/1.25", nil)
+	require.Equal(t, http.StatusOK, allowed.Code)
+	require.Equal(t, int32(1), local.replicateCalls.Load())
+
+	// Pre-replicated local image bypasses upstream policy and returns 200.
+	cached := serve(handler, http.MethodGet, "/v2/preloaded/app/manifests/v1", nil)
+	require.Equal(t, http.StatusOK, cached.Code)
+}

@@ -18,6 +18,7 @@ import (
 	runtime "github.com/container-registry/harbor-satellite/internal/satellite/container_runtime"
 	"github.com/container-registry/harbor-satellite/internal/satellite/events"
 	"github.com/container-registry/harbor-satellite/internal/satellite/hotreload"
+	"github.com/container-registry/harbor-satellite/internal/satellite/policy"
 	proxyhandler "github.com/container-registry/harbor-satellite/internal/satellite/proxy"
 	proxyimage "github.com/container-registry/harbor-satellite/internal/satellite/proxy/process/image"
 	"github.com/container-registry/harbor-satellite/internal/satellite/store"
@@ -354,6 +355,8 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 		return nil
 	}
 
+	ctx, log := logger.InitLogger(ctx, cm.GetLogLevel(), opts.JSONLogging, warnings)
+
 	var (
 		proxyServer   *http.Server
 		proxyListener net.Listener
@@ -365,9 +368,22 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 		return fmt.Errorf("initialize proxy stores: %w", err)
 	}
 
-	proxyLifecycleCtx, cancelProxy := context.WithCancel(context.Background())
+	policyEval, err := policy.NewEvaluator(cm.GetProxyPolicyConfig())
+	if err != nil {
+		return fmt.Errorf("initialize proxy policy evaluator: %w", err)
+	}
+	rejectionTracker := policy.NewRejectionTracker(0)
+
+	proxyLifecycleCtx, cancelProxy := context.WithCancel(context.WithValue(context.Background(), logger.LoggerKey, log))
 	defer cancelProxy()
-	pullHandler, err := proxyimage.NewPull(proxyLifecycleCtx, opts.ProxyMode, localStore, remoteStore)
+	pullHandler, err := proxyimage.NewPull(
+		proxyLifecycleCtx,
+		opts.ProxyMode,
+		localStore,
+		remoteStore,
+		proxyimage.WithPolicy(policyEval),
+		proxyimage.WithRejectionTracker(rejectionTracker),
+	)
 	if err != nil {
 		return fmt.Errorf("initialize OCI proxy pull handler: %w", err)
 	}
@@ -418,8 +434,6 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 		}))
 		fmt.Printf("EXPERIMENTAL: direct delivery enabled, images will be written to %s\n", imageDir)
 	}
-
-	ctx, log := logger.InitLogger(ctx, cm.GetLogLevel(), opts.JSONLogging, warnings)
 
 	// Initialize audit logger from config and attach to context
 	auditCfg := cm.GetAuditConfig()
@@ -484,6 +498,9 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 						// event is emitted before the swap so the disable action is
 						// still captured.
 						currentAuditCfg = reconfigureAuditOnReload(audit, currentAuditCfg, cm.GetAuditConfig(), changedKeys, log)
+						if err := policyEval.Reload(cm.GetProxyPolicyConfig()); err != nil {
+							log.Error().Err(err).Msg("Failed to reload proxy policy")
+						}
 						if err := hotReloadManager.ProcessConfigChanges(changes); err != nil {
 							log.Error().Err(err).Msg("Error processing configuration changes")
 						}
@@ -496,6 +513,7 @@ func run(opts SatelliteOptions, pathConfig *config.PathConfig, shutdownTimeout s
 	eventScheduler := events.NewEventScheduler(log)
 	s := satellite.NewSatellite(cm, criResults, pathConfig.StateFile, pathConfig.StoreDir, pathConfig.DesiredStateFile, eventScheduler)
 	s.SetStores(localStore, remoteStore)
+	s.SetRejectionTracker(rejectionTracker)
 
 	err = s.Run(ctx)
 	if err != nil {

@@ -21,6 +21,7 @@ const (
 	LogLevelChanged    ConfigChangeType = "log_level"
 	IntervalsChanged   ConfigChangeType = "intervals"
 	AuditConfigChanged ConfigChangeType = "audit"
+	ProxyPolicyChanged ConfigChangeType = "proxy_policy"
 )
 
 type ConfigChange struct {
@@ -136,6 +137,14 @@ func (cm *ConfigManager) detectChanges(oldConfig *Config, newConfig *Config) []C
 			Type:     AuditConfigChanged,
 			OldValue: oldConfig.AppConfig.Audit,
 			NewValue: newConfig.AppConfig.Audit,
+		})
+	}
+
+	if !oldConfig.AppConfig.ProxyPolicy.Equal(newConfig.AppConfig.ProxyPolicy) {
+		changes = append(changes, ConfigChange{
+			Type:     ProxyPolicyChanged,
+			OldValue: oldConfig.AppConfig.ProxyPolicy,
+			NewValue: newConfig.AppConfig.ProxyPolicy,
 		})
 	}
 
