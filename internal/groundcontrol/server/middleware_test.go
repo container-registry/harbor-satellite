@@ -1,17 +1,24 @@
 package server
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/auth"
+	"github.com/container-registry/harbor-satellite/internal/groundcontrol/database"
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/spiffe"
 	"github.com/container-registry/harbor-satellite/internal/shared/crypto"
+	auditlog "github.com/container-registry/harbor-satellite/internal/shared/logger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -299,8 +306,9 @@ func TestAuthMiddleware_BasicAuthWrongPasswordRecordsFailedAttempt(t *testing.T)
 	require.NoError(t, mock.ExpectationsWereMet(), "the fifth failed attempt must be recorded and lock the account")
 }
 
-func TestAuthMiddleware_BasicAuthUnknownUserRecordsFailedAttempt(t *testing.T) {
+func TestAuthMiddleware_BasicAuthUnknownUserIsNotRecorded(t *testing.T) {
 	server, mock := newMockServerWithAuth(t)
+	spy := spyOnDB(server)
 
 	mock.ExpectQuery("SELECT .+ FROM login_attempts").
 		WithArgs("nobody").
@@ -308,15 +316,13 @@ func TestAuthMiddleware_BasicAuthUnknownUserRecordsFailedAttempt(t *testing.T) {
 	mock.ExpectQuery("SELECT .+ FROM users WHERE username").
 		WithArgs("nobody").
 		WillReturnError(sql.ErrNoRows)
-	mock.ExpectQuery("INSERT INTO login_attempts").
-		WithArgs("nobody").
-		WillReturnRows(loginAttemptRows(1, sql.NullTime{}))
 
 	rec, nextCalled := serveAuthMiddleware(server, userBasicAuthRequest("nobody", "WrongPass1"))
 
 	require.Equal(t, http.StatusUnauthorized, rec.Code)
 	require.False(t, nextCalled)
 	require.NoError(t, mock.ExpectationsWereMet())
+	require.Empty(t, spy.writes, "an unknown username must not add login_attempts rows on un-rate-limited /api/* routes")
 }
 
 func TestAuthMiddleware_BasicAuthSuccessResetsFailedAttempts(t *testing.T) {
@@ -346,6 +352,7 @@ func TestAuthMiddleware_BasicAuthSuccessResetsFailedAttempts(t *testing.T) {
 
 func TestAuthMiddleware_BasicAuthSuccessWithoutFailedAttempts(t *testing.T) {
 	server, mock := newMockServerWithAuth(t)
+	spy := spyOnDB(server)
 	now := time.Now().UTC().Truncate(time.Second)
 
 	hash, err := auth.HashPassword("SecurePass1")
@@ -364,4 +371,197 @@ func TestAuthMiddleware_BasicAuthSuccessWithoutFailedAttempts(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.True(t, nextCalled)
 	require.NoError(t, mock.ExpectationsWereMet())
+	require.Empty(t, spy.writes, "a normal Basic auth request must not write to the database")
+}
+
+// dbSpy wraps the mock database and records every statement that writes,
+// because sqlmock answers an unexpected statement with an error that the
+// lockout code ignores, so a stray write would otherwise go unnoticed.
+// beforeQuery, when set, runs before each statement reaches the database.
+type dbSpy struct {
+	database.DBTX
+	writes      []string
+	beforeQuery func(query string)
+}
+
+var writeStatement = regexp.MustCompile(`(?i)\b(INSERT|UPDATE|DELETE)\b`)
+
+func (d *dbSpy) observe(query string) {
+	if d.beforeQuery != nil {
+		d.beforeQuery(query)
+	}
+	if writeStatement.MatchString(query) {
+		d.writes = append(d.writes, query)
+	}
+}
+
+func (d *dbSpy) ExecContext(ctx context.Context, query string, args ...interface{}) (sql.Result, error) {
+	d.observe(query)
+	return d.DBTX.ExecContext(ctx, query, args...)
+}
+
+func (d *dbSpy) QueryContext(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error) {
+	d.observe(query)
+	return d.DBTX.QueryContext(ctx, query, args...)
+}
+
+func (d *dbSpy) QueryRowContext(ctx context.Context, query string, args ...interface{}) *sql.Row {
+	d.observe(query)
+	return d.DBTX.QueryRowContext(ctx, query, args...)
+}
+
+func spyOnDB(server *Server) *dbSpy {
+	spy := &dbSpy{DBTX: server.db}
+	server.dbQueries = database.New(spy)
+	return spy
+}
+
+// withFileAudit attaches an audit logger that writes to a temporary file and
+// returns a function that reads back the events logged so far.
+func withFileAudit(t *testing.T, server *Server) func() []map[string]any {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "audit.log")
+	logger, err := auditlog.NewAuditLogger(auditlog.AuditConfig{
+		Enabled: true,
+		Syslog: auditlog.SyslogConfig{
+			Enabled: true,
+			Target:  auditlog.SyslogTargetFile,
+			File:    auditlog.SyslogFileConfig{Path: path},
+		},
+	}, auditlog.ComponentGroundControl)
+	require.NoError(t, err)
+	server.audit = logger
+
+	return func() []map[string]any {
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		var events []map[string]any
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			brace := strings.IndexByte(line, '{')
+			if brace < 0 {
+				continue
+			}
+			var event map[string]any
+			require.NoError(t, json.Unmarshal([]byte(line[brace:]), &event))
+			events = append(events, event)
+		}
+		return events
+	}
+}
+
+func userRow(t *testing.T, password string) *sqlmock.Rows {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Second)
+	hash, err := auth.HashPassword(password)
+	require.NoError(t, err)
+	return sqlmock.NewRows([]string{"id", "username", "password_hash", "role", "created_at", "updated_at"}).
+		AddRow(1, "testuser", hash, "admin", now, now)
+}
+
+func TestAuthMiddleware_BasicAuthFailuresAreAudited(t *testing.T) {
+	tests := []struct {
+		name     string
+		username string
+		expect   func(mock sqlmock.Sqlmock)
+		reason   auditlog.Reason
+	}{
+		{
+			name:     "locked account",
+			username: "testuser",
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("SELECT .+ FROM login_attempts").
+					WithArgs("testuser").
+					WillReturnRows(loginAttemptRows(5, sql.NullTime{Time: time.Now().Add(10 * time.Minute), Valid: true}))
+			},
+			reason: auditlog.ReasonAccountLocked,
+		},
+		{
+			name:     "unknown user",
+			username: "nobody",
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("SELECT .+ FROM login_attempts").
+					WithArgs("nobody").
+					WillReturnError(sql.ErrNoRows)
+				mock.ExpectQuery("SELECT .+ FROM users WHERE username").
+					WithArgs("nobody").
+					WillReturnError(sql.ErrNoRows)
+			},
+			reason: auditlog.ReasonUnknownUser,
+		},
+		{
+			name:     "bad password",
+			username: "testuser",
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery("SELECT .+ FROM login_attempts").
+					WithArgs("testuser").
+					WillReturnError(sql.ErrNoRows)
+				mock.ExpectQuery("SELECT .+ FROM users WHERE username").
+					WithArgs("testuser").
+					WillReturnRows(userRow(t, "SecurePass1"))
+				mock.ExpectQuery("INSERT INTO login_attempts").
+					WithArgs("testuser").
+					WillReturnRows(loginAttemptRows(1, sql.NullTime{}))
+			},
+			reason: auditlog.ReasonBadPassword,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, mock := newMockServerWithAuth(t)
+			events := withFileAudit(t, server)
+			tc.expect(mock)
+
+			rec, nextCalled := serveAuthMiddleware(server, userBasicAuthRequest(tc.username, "WrongPass1"))
+
+			require.Equal(t, http.StatusUnauthorized, rec.Code)
+			require.False(t, nextCalled)
+			require.NoError(t, mock.ExpectationsWereMet())
+
+			logged := events()
+			require.Len(t, logged, 1)
+			require.Equal(t, string(auditlog.OpAuth), logged[0]["operation"])
+			require.Equal(t, string(auditlog.ResUser), logged[0]["resource_type"])
+			require.Equal(t, string(auditlog.OutcomeFailure), logged[0]["outcome"])
+			require.Equal(t, tc.username, logged[0]["actor"])
+			require.Equal(t, string(auditlog.ActorUser), logged[0]["actor_type"])
+			require.Equal(t, string(tc.reason), logged[0]["reason"])
+		})
+	}
+}
+
+// A client that disconnects while its password is being checked must still
+// have the failed attempt counted, or it could guess without ever being locked.
+func TestAuthMiddleware_BasicAuthFailedAttemptSurvivesClientDisconnect(t *testing.T) {
+	server, mock := newMockServerWithAuth(t)
+	spy := spyOnDB(server)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	spy.beforeQuery = func(query string) {
+		if strings.Contains(query, "INSERT INTO login_attempts") {
+			cancel()
+		}
+	}
+
+	mock.ExpectQuery("SELECT .+ FROM login_attempts").
+		WithArgs("testuser").
+		WillReturnRows(loginAttemptRows(4, sql.NullTime{}))
+	mock.ExpectQuery("SELECT .+ FROM users WHERE username").
+		WithArgs("testuser").
+		WillReturnRows(userRow(t, "SecurePass1"))
+	mock.ExpectQuery("INSERT INTO login_attempts").
+		WithArgs("testuser").
+		WillReturnRows(loginAttemptRows(5, sql.NullTime{}))
+	mock.ExpectExec("UPDATE login_attempts").
+		WithArgs("testuser", sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+
+	req := userBasicAuthRequest("testuser", "WrongPass1").WithContext(ctx)
+	rec, nextCalled := serveAuthMiddleware(server, req)
+
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
+	require.False(t, nextCalled)
+	require.NoError(t, mock.ExpectationsWereMet(), "the failed attempt must be recorded and lock the account after the client is gone")
 }

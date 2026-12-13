@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -124,34 +123,55 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 // authenticateBasicUser checks user Basic auth credentials with the same
 // account lockout rules as the login handler: a locked account is rejected
 // before the password is checked, a failed attempt is recorded, and a
-// successful one clears earlier failures.
+// successful one clears earlier failures. Failures are audited like Login.
 func (s *Server) authenticateBasicUser(r *http.Request, username, password string) (AuthUser, bool, error) {
-	attempts, err := s.dbQueries.GetLoginAttempts(r.Context(), username)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	lockout, err := s.loadLoginLockout(r.Context(), username)
+	if err != nil {
 		return AuthUser{}, false, err
 	}
-	hasAttempts := err == nil
 
-	if hasAttempts && attempts.LockedUntil.Valid && attempts.LockedUntil.Time.After(time.Now()) {
+	if lockout.locked(time.Now()) {
+		s.auditBasicAuthFailure(r, username, auditlog.ReasonAccountLocked)
 		return AuthUser{}, false, nil
 	}
 
 	dbUser, lookupErr := s.dbQueries.GetUserByUsername(r.Context(), username)
-	valid := lookupErr == nil && auth.VerifyPassword(password, dbUser.PasswordHash)
-	if !valid {
-		s.recordFailedAttempt(r, username)
+	if knownUser := lookupErr == nil; !knownUser {
+		// Unknown usernames are not counted: /api/* is not rate limited, so
+		// counting them would let any client grow login_attempts without
+		// bound, and only existing accounts can be locked. The password is
+		// still checked against a fixed hash so that an unknown username
+		// costs the same Argon2 work as a wrong password.
+		_ = auth.VerifyPassword(password, crypto.TimingMitigationHash)
+		s.auditBasicAuthFailure(r, username, auditlog.ReasonUnknownUser)
 		return AuthUser{}, false, nil
 	}
 
-	if hasAttempts && (attempts.FailedCount > 0 || attempts.LockedUntil.Valid) {
-		_ = s.dbQueries.ResetLoginAttempts(r.Context(), username) //nolint:errcheck // same as the login handler
+	if !auth.VerifyPassword(password, dbUser.PasswordHash) {
+		s.recordFailedAttempt(r, username)
+		s.auditBasicAuthFailure(r, username, auditlog.ReasonBadPassword)
+		return AuthUser{}, false, nil
 	}
+
+	s.clearFailedAttempts(r.Context(), username, lockout)
 
 	return AuthUser{
 		ID:       dbUser.ID,
 		Username: dbUser.Username,
 		Role:     dbUser.Role,
 	}, true, nil
+}
+
+// auditBasicAuthFailure records a rejected user Basic auth attempt.
+func (s *Server) auditBasicAuthFailure(r *http.Request, username string, reason auditlog.Reason) {
+	s.auditEvent(r, auditlog.AuditEvent{
+		Operation:    auditlog.OpAuth,
+		ResourceType: auditlog.ResUser,
+		Outcome:      auditlog.OutcomeFailure,
+		Actor:        username,
+		ActorType:    auditlog.ActorUser,
+		Reason:       reason,
+	})
 }
 
 // RequireRole creates middleware that checks if user has the required role

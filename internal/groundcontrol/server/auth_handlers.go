@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -41,13 +42,13 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check if account is locked
-	attempts, err := s.dbQueries.GetLoginAttempts(r.Context(), req.Username)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	lockout, err := s.loadLoginLockout(r.Context(), req.Username)
+	if err != nil {
 		WriteJSONError(w, "Internal server error", http.StatusInternalServerError)
 		return
 	}
 
-	if err == nil && attempts.LockedUntil.Valid && attempts.LockedUntil.Time.After(time.Now()) {
+	if lockout.locked(time.Now()) {
 		s.auditEvent(r, auditlog.AuditEvent{
 			Operation:    auditlog.OpLogin,
 			ResourceType: auditlog.ResSession,
@@ -92,7 +93,7 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_ = s.dbQueries.ResetLoginAttempts(r.Context(), req.Username) //nolint:errcheck // Reset failed attempts on success (ignore errors)
+	s.clearFailedAttempts(r.Context(), req.Username, lockout)
 
 	// Generate session token
 	token, err := auth.GenerateSessionToken()
@@ -189,15 +190,62 @@ func (s *Server) RefreshSatellite(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// failedAttemptWriteTimeout bounds the failed-attempt write, which does not
+// end with the request.
+const failedAttemptWriteTimeout = 5 * time.Second
+
+// loginLockout is the failed-login state of a username, read before its
+// password is checked. Login and user Basic auth both use it, so the two
+// paths apply the same lockout rules.
+type loginLockout struct {
+	attempts database.LoginAttempt
+	found    bool
+}
+
+// loadLoginLockout reads the failed-login state of username. A username with
+// no recorded failures is not an error.
+func (s *Server) loadLoginLockout(ctx context.Context, username string) (loginLockout, error) {
+	attempts, err := s.dbQueries.GetLoginAttempts(ctx, username)
+	if errors.Is(err, sql.ErrNoRows) {
+		return loginLockout{}, nil
+	}
+	if err != nil {
+		return loginLockout{}, err
+	}
+	return loginLockout{attempts: attempts, found: true}, nil
+}
+
+// locked reports whether the account is locked at now.
+func (l loginLockout) locked(now time.Time) bool {
+	return l.found && l.attempts.LockedUntil.Valid && l.attempts.LockedUntil.Time.After(now)
+}
+
+// clearFailedAttempts resets the failed-login state after a successful login.
+// It skips the write when there is nothing to clear, so a normal authenticated
+// request does not write to the database.
+func (s *Server) clearFailedAttempts(ctx context.Context, username string, l loginLockout) {
+	if !l.found || (l.attempts.FailedCount == 0 && !l.attempts.LockedUntil.Valid) {
+		return
+	}
+	_ = s.dbQueries.ResetLoginAttempts(ctx, username) //nolint:errcheck // a failed reset only leaves earlier failures in place
+}
+
+// recordFailedAttempt counts a failed login for username and locks the account
+// once it reaches maxFailedAttempts. The writes run on a context that is not
+// cancelled with the request: a client that disconnects while its password is
+// being checked must not be able to skip the count and so the lockout.
 func (s *Server) recordFailedAttempt(r *http.Request, username string) {
-	attempts, err := s.dbQueries.UpsertLoginAttempt(r.Context(), username)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), failedAttemptWriteTimeout)
+	defer cancel()
+
+	attempts, err := s.dbQueries.UpsertLoginAttempt(ctx, username)
 	if err != nil {
 		return
 	}
 
 	if attempts.FailedCount >= maxFailedAttempts {
 		lockUntil := time.Now().Add(s.lockoutDuration)
-		if err := s.dbQueries.LockAccount(r.Context(), database.LockAccountParams{
+		if err := s.dbQueries.LockAccount(ctx, database.LockAccountParams{
 			Username:    username,
 			LockedUntil: sql.NullTime{Time: lockUntil, Valid: true},
 		}); err != nil {

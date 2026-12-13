@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -279,10 +280,6 @@ func TestLoginHandler(t *testing.T) {
 			WillReturnRows(sqlmock.NewRows([]string{"id", "username", "password_hash", "role", "created_at", "updated_at"}).
 				AddRow(1, "testuser", hash, "admin", now, now))
 
-		mock.ExpectExec("UPDATE login_attempts").
-			WithArgs("testuser").
-			WillReturnResult(sqlmock.NewResult(0, 0))
-
 		mock.ExpectQuery("INSERT INTO sessions").
 			WithArgs(int32(1), sqlmock.AnyArg(), sqlmock.AnyArg()).
 			WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "token", "expires_at", "created_at"}).
@@ -296,6 +293,66 @@ func TestLoginHandler(t *testing.T) {
 
 		require.Equal(t, http.StatusOK, rr.Code)
 		require.Contains(t, rr.Body.String(), "token")
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("success clears earlier failed attempts", func(t *testing.T) {
+		server, mock := newMockServerWithAuth(t)
+		now := time.Now().UTC().Truncate(time.Second)
+
+		mock.ExpectQuery("SELECT .+ FROM login_attempts").
+			WithArgs("testuser").
+			WillReturnRows(loginAttemptRows(3, sql.NullTime{}))
+		mock.ExpectQuery("SELECT .+ FROM users WHERE username").
+			WithArgs("testuser").
+			WillReturnRows(userRow(t, "SecurePass1"))
+		mock.ExpectExec("UPDATE login_attempts").
+			WithArgs("testuser").
+			WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("INSERT INTO sessions").
+			WithArgs(int32(1), sqlmock.AnyArg(), sqlmock.AnyArg()).
+			WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "token", "expires_at", "created_at"}).
+				AddRow(1, 1, "session-token", now.Add(time.Hour), now))
+
+		body := mustMarshalJSON(t, LoginRequest{Username: "testuser", Password: "SecurePass1"})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body))
+
+		rr := httptest.NewRecorder()
+		server.Login(rr, req)
+
+		require.Equal(t, http.StatusOK, rr.Code)
+		require.NoError(t, mock.ExpectationsWereMet())
+	})
+
+	t.Run("wrong password is recorded after the client disconnects", func(t *testing.T) {
+		server, mock := newMockServerWithAuth(t)
+		spy := spyOnDB(server)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		spy.beforeQuery = func(query string) {
+			if strings.Contains(query, "INSERT INTO login_attempts") {
+				cancel()
+			}
+		}
+
+		mock.ExpectQuery("SELECT .+ FROM login_attempts").
+			WithArgs("testuser").
+			WillReturnError(sql.ErrNoRows)
+		mock.ExpectQuery("SELECT .+ FROM users WHERE username").
+			WithArgs("testuser").
+			WillReturnRows(userRow(t, "CorrectPass1"))
+		mock.ExpectQuery("INSERT INTO login_attempts").
+			WithArgs("testuser").
+			WillReturnRows(loginAttemptRows(1, sql.NullTime{}))
+
+		body := mustMarshalJSON(t, LoginRequest{Username: "testuser", Password: "WrongPass1"})
+		req := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body)).WithContext(ctx)
+
+		rr := httptest.NewRecorder()
+		server.Login(rr, req)
+
+		require.Equal(t, http.StatusUnauthorized, rr.Code)
 		require.NoError(t, mock.ExpectationsWereMet())
 	})
 
