@@ -223,3 +223,15 @@ func (cm *ConfigManager) GetDirectDeliveryConfig() DirectDeliveryConfig {
 
 	return cm.config.AppConfig.DirectDelivery
 }
+
+func (cm *ConfigManager) GetProxyPolicyConfig() ProxyPolicyConfig {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+
+	cfg := cm.config.AppConfig.ProxyPolicy
+	if len(cfg.Rules) > 0 {
+		cfg.Rules = append([]ProxyPolicyRule(nil), cfg.Rules...)
+	}
+
+	return cfg
+}
