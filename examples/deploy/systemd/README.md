@@ -29,7 +29,11 @@ The script creates the `harbor-satellite` system user and installs:
 - `/etc/harbor-satellite/satellite.env` (only if it does not exist yet)
 - an empty drop-in directory at `/etc/systemd/system/harbor-satellite.service.d/`
 
-Edit `/etc/harbor-satellite/satellite.env`. `GROUND_CONTROL_URL` and `HARBOR_REGISTRY_URL` are always required. Add `TOKEN` for token registration, or the `SPIFFE_*` variables from `examples/spiffe.env.example`. Then start the service:
+Edit `/etc/harbor-satellite/satellite.env`. `GROUND_CONTROL_URL` and `HARBOR_REGISTRY_URL` are always required. Add `TOKEN` for token registration, or the `SPIFFE_*` variables from `examples/spiffe.env.example`.
+
+In token mode, keep `TOKEN` set after enrollment. Satellite requires the setting at startup and uses the saved registration in `config.json` on subsequent starts.
+
+Start the service:
 
 ```bash
 sudo systemctl enable --now harbor-satellite.service
