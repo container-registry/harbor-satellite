@@ -319,6 +319,77 @@ func TestSyncHandler_InvalidHeartbeatInterval(t *testing.T) {
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
+// state_report_interval is optional, so a sync without it must still succeed
+// when the robot has an expiry, and the refresh check must use the default interval.
+func TestSyncHandler_RobotExpiryWithoutHeartbeatInterval(t *testing.T) {
+	tests := []struct {
+		name        string
+		interval    string
+		expiresIn   time.Duration
+		wantRefresh bool
+	}{
+		{name: "no interval, robot expires within two default intervals", interval: "", expiresIn: 3 * time.Minute, wantRefresh: true},
+		{name: "no interval, robot expires later", interval: "", expiresIn: time.Hour, wantRefresh: false},
+		{name: "reported interval is used over the default", interval: "@every 00h00m30s", expiresIn: 3 * time.Minute, wantRefresh: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, mock := newMockServer(t)
+
+			now := time.Now().UTC().Truncate(time.Second)
+
+			satRows := sqlmock.NewRows([]string{"id", "name", "created_at", "updated_at", "last_seen", "heartbeat_interval"}).
+				AddRow(1, "edge-01", now, now, sql.NullTime{}, sql.NullString{})
+			mock.ExpectQuery("SELECT .+ FROM satellites WHERE name").
+				WithArgs("edge-01").
+				WillReturnRows(satRows)
+
+			expiry := sql.NullTime{Time: time.Now().Add(tt.expiresIn), Valid: true}
+			robotRows := sqlmock.NewRows([]string{"id", "robot_name", "robot_secret_hash", "robot_id", "satellite_id", "robot_expiry", "created_at", "updated_at"}).
+				AddRow(1, "robot$satellite-edge-01", "hashed-secret", "100", 1, expiry, now, now)
+			mock.ExpectQuery("SELECT .+ FROM robot_accounts WHERE satellite_id").
+				WithArgs(int32(1)).
+				WillReturnRows(robotRows)
+
+			statusRows := sqlmock.NewRows([]string{
+				"id", "satellite_id", "activity", "latest_state_digest", "latest_config_digest",
+				"cpu_percent", "memory_used_bytes", "storage_used_bytes", "last_sync_duration_ms",
+				"image_count", "reported_at", "created_at", "artifact_ids",
+			}).AddRow(
+				1, 1, "", sql.NullString{}, sql.NullString{},
+				sql.NullString{}, sql.NullInt64{}, sql.NullInt64{}, sql.NullInt64{},
+				sql.NullInt32{Int32: 0, Valid: true}, now, now, pq.Array([]int32(nil)),
+			)
+			mock.ExpectQuery("INSERT INTO satellite_status").WillReturnRows(statusRows)
+			mock.ExpectExec("UPDATE satellites SET last_seen").WillReturnResult(sqlmock.NewResult(0, 1))
+
+			reqBody := SatelliteStatusRequest{
+				Name:                "edge-01",
+				StateReportInterval: tt.interval,
+				RequestCreatedTime:  now,
+			}
+			body := mustMarshalJSON(t, reqBody)
+			req := httptest.NewRequest(http.MethodPost, "/satellites/sync", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+
+			rr := httptest.NewRecorder()
+			server.SyncSatellite(rr, req)
+
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+
+			var resp SatelliteSyncResponse
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &resp))
+			if tt.wantRefresh {
+				require.Contains(t, resp.Events, "refresh_credentials")
+			} else {
+				require.NotContains(t, resp.Events, "refresh_credentials")
+			}
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
+}
+
 func TestSyncHandler_BatchInsertArtifactsFails(t *testing.T) {
 	server, mock := newMockServer(t)
 

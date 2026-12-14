@@ -206,7 +206,6 @@ SELECT s.id, s.name, s.created_at, s.updated_at, s.last_seen, s.heartbeat_interv
        EXTRACT(EPOCH FROM (NOW() - s.last_seen))::BIGINT as seconds_since_seen
 FROM satellites s
 WHERE s.last_seen IS NOT NULL
-  AND s.heartbeat_interval IS NOT NULL
   AND s.last_seen < NOW() - (
     CASE
       WHEN s.heartbeat_interval LIKE '@every %'
