@@ -97,9 +97,10 @@ REG_USER=user REG_PASS=pass task publish DEST=ghcr.io/myorg/project
 
 | Command | Description |
 |---------|-------------|
-| `task e2e` | Run `e2e-test`, `e2e-byo` and `e2e-spiffe` in sequence |
+| `task e2e` | Run `e2e-test`, `e2e-byo`, `e2e-peer-copy` and `e2e-spiffe` in sequence |
 | `task e2e-test` | Run main E2E test only |
 | `task e2e-byo` | Run BYO registry E2E test |
+| `task e2e-peer-copy` | Run the [air-gapped peer copy demo](../docs/guides/air-gapped-peer-copy.md) and verify digest matching and group filtering |
 | `task e2e-spiffe` | Run SPIFFE join token E2E test |
 | `task e2e-crash-recovery` | Run crash recovery E2E test with the local OCI store |
 | `task e2e-crash-recovery-byo` | Run crash recovery E2E test with a BYO registry |

@@ -40,6 +40,30 @@ tasks:
       - task: verify-byo
       - echo "BYO registry E2E test passed"
 
+  test-peer-copy:
+    desc: Verify peer copy and group filtering after Harbor stops
+    cmds:
+      - defer: >-
+          docker compose -f test/e2e/docker/docker-compose.yml
+          -f test/e2e/docker/docker-compose.peer-copy.yml down -v
+      - task: setup
+      - task: wait-harbor
+      - task: wait-groundcontrol
+      - task: seed-harbor
+      - docker build -t satellite:e2e -f Dockerfile .
+      - sh test/e2e/peer-copy.sh
+    env:
+      GC_URL: "{{.GROUNDCONTROL_URL}}"
+      GC_ADMIN_USER: "{{.GROUNDCONTROL_ADMIN_USER}}"
+      GC_ADMIN_PASSWORD: "{{.GROUNDCONTROL_ADMIN_PASSWORD}}"
+      HARBOR_API: "{{.HARBOR_API}}"
+      HARBOR_ADMIN_USER: "{{.HARBOR_ADMIN_USER}}"
+      HARBOR_ADMIN_PASSWORD: "{{.HARBOR_ADMIN_PASSWORD}}"
+      HARBOR_INTERNAL_URL: "{{.HARBOR_INTERNAL_URL}}"
+      HARBOR_PROJECT: "{{.PROJECT_NAME}}"
+      IMAGE_REPOSITORY: "{{.PROJECT_NAME}}/alpine"
+      SATELLITE_GROUP: "{{.DEST_NAMESPACE}}"
+
   test-spiffe:
     desc: Run SPIFFE join token E2E test
     cmds:
@@ -268,8 +292,8 @@ tasks:
         fi
         echo "SPIRE server is healthy"
 
-  init-harbor:
-    desc: Initialize Harbor with project, image, registry, and replication policy
+  seed-harbor:
+    desc: Create the Harbor project and push the test image
     cmds:
       - |
         echo "Creating project..."
@@ -293,6 +317,11 @@ tasks:
           docker push localhost:8080/{{.PROJECT_NAME}}/alpine:latest --tls-verify=false
         fi
 
+  init-harbor:
+    desc: Initialize Harbor with project, image, registry, and replication policy
+    cmds:
+      - task: seed-harbor
+      - |
         echo "Creating registry..."
         curl -sf -X POST {{.HARBOR_API}}/registries \
           -u {{.HARBOR_ADMIN_USER}}:{{.HARBOR_ADMIN_PASSWORD}} \

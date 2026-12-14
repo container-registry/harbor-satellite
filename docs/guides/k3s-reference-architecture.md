@@ -374,6 +374,8 @@ docker logs edge-registry 2>&1 | grep "library/nginx"
 
 The pod events show `Pulling image` followed by `Successfully pulled`, and the `edge-registry` access log shows the manifest and blob `GET` requests from containerd.
 
+To let a Satellite fill missing images from a trusted edge registry during an outage, see [Air-gapped peer copy](air-gapped-peer-copy.md).
+
 ---
 
 ## 6. Setup Guide: Method 2 - Automated Air-Gap via Direct Delivery
