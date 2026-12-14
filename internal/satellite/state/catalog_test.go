@@ -304,8 +304,9 @@ func TestCollectCachedImages(t *testing.T) {
 				writeJSON(t, w, tagsResponse{Tags: []string{"v1"}})
 			case "/v2/app/one/manifests/v1":
 				w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
-				_, err := w.Write([]byte(manifest))
-				require.NoError(t, err)
+				if _, err := w.Write([]byte(manifest)); err != nil {
+					t.Errorf("writing manifest: %v", err)
+				}
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
