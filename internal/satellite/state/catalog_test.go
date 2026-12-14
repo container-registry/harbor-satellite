@@ -291,7 +291,6 @@ func TestCollectCachedImages(t *testing.T) {
 			"config": {"mediaType": "application/vnd.oci.image.config.v1+json", "size": 1000, "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 			"layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "size": 5000, "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}]
 		}`
-		
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			user, pass, ok := r.BasicAuth()
 			if !ok || user != "u" || pass != "p" {
@@ -305,7 +304,8 @@ func TestCollectCachedImages(t *testing.T) {
 				writeJSON(t, w, tagsResponse{Tags: []string{"v1"}})
 			case "/v2/app/one/manifests/v1":
 				w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
-				_, _ = w.Write([]byte(manifest))
+				_, err := w.Write([]byte(manifest))
+				require.NoError(t, err)
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
