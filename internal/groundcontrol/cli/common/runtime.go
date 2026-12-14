@@ -1,9 +1,12 @@
 package common
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -69,6 +72,54 @@ func (r *Runtime) ValidateAuth() error {
 	return nil
 }
 
+// wrongCurrentPasswordMessage is the error message Ground Control returns when
+// the current password of an own-password change does not match.
+const wrongCurrentPasswordMessage = "Current password is incorrect"
+
+// maxErrorBodySize bounds how much of a 401 response is read to find its message.
+const maxErrorBodySize = 64 << 10
+
+// passwordWasRejected reports whether a 401 response rejects a password in the
+// request body rather than the session token. Such a response says nothing
+// about the session, so the stored session stays.
+func passwordWasRejected(request *http.Request, response *http.Response) bool {
+	path := strings.TrimRight(request.URL.Path, "/")
+	switch request.Method {
+	case http.MethodPost:
+		// Login is public, so its 401 is always about the submitted credentials.
+		return strings.HasSuffix(path, "/login")
+	case http.MethodPatch:
+		// The auth middleware answers this route with 401 too when the session
+		// itself is rejected, so only the handler's own message keeps the session.
+		return strings.HasSuffix(path, "/api/users/password") &&
+			errorMessage(response) == wrongCurrentPasswordMessage
+	default:
+		return false
+	}
+}
+
+// errorMessage returns the message of a JSON error response. The body stays
+// readable for the caller.
+func errorMessage(response *http.Response) string {
+	original := response.Body
+	read, err := io.ReadAll(io.LimitReader(original, maxErrorBodySize))
+	response.Body = struct {
+		io.Reader
+		io.Closer
+	}{io.MultiReader(bytes.NewReader(read), original), original}
+	if err != nil {
+		return ""
+	}
+
+	var payload struct {
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(read, &payload); err != nil {
+		return ""
+	}
+	return payload.Message
+}
+
 type storedTokenDoer struct {
 	client  *http.Client
 	runtime *Runtime
@@ -81,6 +132,9 @@ func (d *storedTokenDoer) Do(request *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if response.StatusCode != http.StatusUnauthorized || !d.runtime.UsingStoredToken() {
+		return response, nil
+	}
+	if passwordWasRejected(request, response) {
 		return response, nil
 	}
 	if err := d.runtime.RemoveStoredToken(); err != nil {
