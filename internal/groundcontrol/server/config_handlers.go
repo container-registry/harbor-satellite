@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"maps"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/container-registry/harbor-satellite/internal/groundcontrol/database"
@@ -264,10 +267,140 @@ func (s *Server) CreateConfig(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusCreated)
 }
 
-func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request, configName string) {
-	var req ConfigMergePatch
+// maxConfigPatchBytes caps an UpdateConfig body. A satellite config is a few KB.
+const maxConfigPatchBytes = 1 << 20
 
-	if err := DecodeRequestBody(r, &req); err != nil {
+// readConfigMergePatch reads an UpdateConfig body, checks that it is a valid
+// ConfigMergePatch, and returns the body as sent. The body must not be
+// re-encoded through ConfigMergePatch: its generated fields are omitzero, so
+// false and other zero values would be dropped and a patch could never set them.
+//
+// Because the body is merged as sent, every key must exactly match a schema
+// field. encoding/json matches keys case-insensitively and skips unknown ones,
+// so without this check "LOG_LEVEL" would be stored next to "log_level" and the
+// satellite would keep the old value.
+func readConfigMergePatch(w http.ResponseWriter, r *http.Request) ([]byte, error) {
+	invalid := &AppError{Message: "Invalid request body", Code: http.StatusBadRequest}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxConfigPatchBytes))
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return nil, &AppError{Message: "Request body too large", Code: http.StatusRequestEntityTooLarge}
+	}
+	if err != nil {
+		return nil, invalid
+	}
+	var req ConfigMergePatch
+	if err := json.Unmarshal(body, &req); err != nil {
+		return nil, invalid
+	}
+	var raw any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, invalid
+	}
+	if key, hint := unknownPatchKey(raw, reflect.TypeFor[ConfigMergePatch](), ""); key != "" {
+		msg := fmt.Sprintf("Invalid request body: unknown field %q", key)
+		if hint != "" {
+			msg += fmt.Sprintf(", did you mean %q?", hint)
+		}
+		return nil, &AppError{Message: msg, Code: http.StatusBadRequest}
+	}
+	return body, nil
+}
+
+// unknownPatchKey walks a decoded merge patch next to the Go type it must match
+// and returns the path of the first key that is not exactly a JSON field name,
+// such as "app_config.LOG_LEVEL". hint is the right field name when the key
+// only differs in case. Keys are checked in sorted order, so the result is stable.
+func unknownPatchKey(v any, t reflect.Type, path string) (key, hint string) {
+	t = unwrapPatchType(t)
+	switch val := v.(type) {
+	case map[string]any:
+		if t.Kind() != reflect.Struct && t.Kind() != reflect.Map {
+			return "", ""
+		}
+		var fields map[string]reflect.Type // stays nil for a map: its keys are free-form
+		if t.Kind() == reflect.Struct {
+			fields = patchFields(t)
+		}
+		for _, k := range slices.Sorted(maps.Keys(val)) {
+			childPath := k
+			if path != "" {
+				childPath = path + "." + k
+			}
+			var childType reflect.Type
+			if fields == nil {
+				childType = t.Elem()
+			} else {
+				ft, ok := fields[k]
+				if !ok {
+					return childPath, fieldNameIgnoringCase(fields, k)
+				}
+				childType = ft
+			}
+			if badKey, badHint := unknownPatchKey(val[k], childType, childPath); badKey != "" {
+				return badKey, badHint
+			}
+		}
+	case []any:
+		if t.Kind() != reflect.Slice && t.Kind() != reflect.Array {
+			return "", ""
+		}
+		for i, item := range val {
+			if badKey, badHint := unknownPatchKey(item, t.Elem(), fmt.Sprintf("%s[%d]", path, i)); badKey != "" {
+				return badKey, badHint
+			}
+		}
+	}
+	return "", ""
+}
+
+// unwrapPatchType removes pointers and nullable.Nullable, which is a map[bool]T.
+func unwrapPatchType(t reflect.Type) reflect.Type {
+	for {
+		switch {
+		case t.Kind() == reflect.Pointer:
+			t = t.Elem()
+		case t.Kind() == reflect.Map && t.Key().Kind() == reflect.Bool:
+			t = t.Elem()
+		default:
+			return t
+		}
+	}
+}
+
+// patchFields maps the JSON field names of struct type t to their types.
+// Embedded structs are not promoted: no schema type embeds one, and
+// TestReadConfigMergePatchAcceptsEverySatelliteSetting fails if one does.
+func patchFields(t reflect.Type) map[string]reflect.Type {
+	fields := make(map[string]reflect.Type, t.NumField())
+	for i := range t.NumField() {
+		f := t.Field(i)
+		tag := f.Tag.Get("json")
+		if !f.IsExported() || tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if name == "" {
+			name = f.Name
+		}
+		fields[name] = f.Type
+	}
+	return fields
+}
+
+func fieldNameIgnoringCase(fields map[string]reflect.Type, key string) string {
+	for name := range fields {
+		if strings.EqualFold(name, key) {
+			return name
+		}
+	}
+	return ""
+}
+
+func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request, configName string) {
+	patch, err := readConfigMergePatch(w, r)
+	if err != nil {
 		log.Println("Error decoding request body: ", err)
 		HandleAppError(w, err)
 		return
@@ -323,14 +456,7 @@ func (s *Server) UpdateConfig(w http.ResponseWriter, r *http.Request, configName
 		return
 	}
 
-	configJson, err := json.Marshal(req)
-	if err != nil {
-		log.Println("Could not marshal JSON: ", err)
-		HandleAppError(w, err)
-		return
-	}
-
-	patchedJson, err := jsonpatch.MergePatch(existing.Config, configJson)
+	patchedJson, err := jsonpatch.MergePatch(existing.Config, patch)
 	if err != nil {
 		log.Printf("error: unable to apply patch %v", err)
 		err := &AppError{

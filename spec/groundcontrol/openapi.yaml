@@ -227,7 +227,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ConfigResponse"
         "400":
-          description: Configuration name, body, or merge patch is invalid.
+          description: Configuration name, body, or merge patch is invalid. Keys must match the schema exactly, including case; the message names the first key that does not.
           content:
             application/json:
               schema:
@@ -240,6 +240,12 @@ paths:
                 $ref: "#/components/schemas/AppError"
         "404":
           description: Configuration was not found.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AppError"
+        "413":
+          description: Request body is larger than 1 MiB.
           content:
             application/json:
               schema:
