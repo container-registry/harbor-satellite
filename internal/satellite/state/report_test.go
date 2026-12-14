@@ -13,7 +13,7 @@ func TestCollectStatusReportParams_EmptyRegistryURL(t *testing.T) {
 	req := &StatusReportParams{}
 	cfg := config.MetricsConfig{}
 
-	collectStatusReportParams(ctx, 30*time.Second, req, cfg, "", false)
+	collectStatusReportParams(ctx, 30*time.Second, req, cfg, "", "", "", false)
 
 	require.Nil(t, req.CachedImages)
 	require.Equal(t, 0, req.ImageCount)
@@ -24,7 +24,7 @@ func TestCollectStatusReportParams_UnreachableRegistry(t *testing.T) {
 	req := &StatusReportParams{}
 	cfg := config.MetricsConfig{}
 
-	collectStatusReportParams(ctx, 30*time.Second, req, cfg, "127.0.0.1:1", true)
+	collectStatusReportParams(ctx, 30*time.Second, req, cfg, "127.0.0.1:1", "", "", true)
 
 	// Should gracefully handle the error - no cached images, image count stays 0
 	require.Nil(t, req.CachedImages)

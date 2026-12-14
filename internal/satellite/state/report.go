@@ -30,7 +30,7 @@ type StatusReportParams struct {
 	CachedImages        []CachedImage `json:"cached_images,omitempty"`
 }
 
-func collectStatusReportParams(ctx context.Context, heartbeatInterval time.Duration, req *StatusReportParams, cfg config.MetricsConfig, registryURL string, insecure bool) {
+func collectStatusReportParams(ctx context.Context, heartbeatInterval time.Duration, req *StatusReportParams, cfg config.MetricsConfig, registryURL, username, password string, insecure bool) {
 	log := logger.FromContext(ctx)
 
 	if cfg.CollectCPU {
@@ -44,7 +44,7 @@ func collectStatusReportParams(ctx context.Context, heartbeatInterval time.Durat
 	}
 
 	if registryURL != "" {
-		cached, err := collectCachedImages(ctx, registryURL, insecure)
+		cached, err := collectCachedImages(ctx, registryURL, username, password, insecure)
 		if err != nil {
 			log.Warn().Err(err).Msg("Failed to collect cached images")
 		} else {
