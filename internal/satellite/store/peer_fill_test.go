@@ -1,7 +1,9 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"sync"
@@ -9,9 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/container-registry/harbor-satellite/internal/shared/logger"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 	"oras.land/oras-go/v2"
+	"oras.land/oras-go/v2/errdef"
 )
 
 type recordingStore struct {
@@ -462,6 +467,135 @@ func TestHarborTimeoutFromEmptyContext(t *testing.T) {
 	require.Equal(t, time.Duration(0), HarborTimeoutFrom(context.Background()))
 	require.Equal(t, 30*time.Second, HarborTimeoutFrom(WithHarborTimeout(context.Background(), 30*time.Second)))
 	require.Equal(t, context.Background(), WithHarborTimeout(context.Background(), 0))
+}
+
+func TestPeerCopyLogsAttemptDurationAndBytes(t *testing.T) {
+	peer := &recordingStore{}
+	local := &recordingStore{replicateCtx: func(ctx context.Context, _ Store, _ []Artifact) error {
+		noteCopiedBytes(ctx, 128)
+		return nil
+	}}
+	filling, err := NewPeerFillingStore(local, func() []Store {
+		return []Store{LabelStore(peer, "http://peer:5000")}
+	}, PeerFillOptions{Timeout: time.Second, Retries: 0})
+	require.NoError(t, err)
+	var buf bytes.Buffer
+
+	err = filling.Replicate(logContext(&buf), &recordingStore{}, []Artifact{{Name: "demo/app", Tag: "latest"}})
+
+	require.NoError(t, err)
+	events := logEvents(t, &buf)
+	require.Len(t, events, 1)
+	require.Equal(t, "artifact replicated from peer", events[0]["message"])
+	require.Equal(t, "demo/app:latest", events[0]["reference"])
+	require.Equal(t, "http://peer:5000", events[0]["peer"])
+	require.EqualValues(t, 1, events[0]["attempt"])
+	require.EqualValues(t, 128, events[0]["bytes"])
+	_, ok := events[0]["duration"].(float64)
+	require.True(t, ok)
+}
+
+func TestPeerCopyLogsRetryBeforeTheExtraAttempt(t *testing.T) {
+	peerErr := errors.New("connection refused")
+	peer := &recordingStore{}
+	var calls atomic.Int32
+	local := &recordingStore{replicateCtx: func(_ context.Context, _ Store, _ []Artifact) error {
+		if calls.Add(1) == 1 {
+			return peerErr
+		}
+		return nil
+	}}
+	filling, err := NewPeerFillingStore(local, func() []Store {
+		return []Store{LabelStore(peer, "http://peer:5000")}
+	}, PeerFillOptions{Timeout: time.Second, Retries: 1})
+	require.NoError(t, err)
+	var buf bytes.Buffer
+
+	err = filling.Replicate(logContext(&buf), &recordingStore{}, []Artifact{{Name: "demo/app", Tag: "latest"}})
+
+	require.NoError(t, err)
+	events := logEvents(t, &buf)
+	require.Len(t, events, 3)
+	require.Equal(t, "peer copy failed", events[0]["message"])
+	require.Equal(t, "demo/app:latest", events[0]["reference"])
+	require.Equal(t, "http://peer:5000", events[0]["peer"])
+	require.EqualValues(t, 1, events[0]["attempt"])
+	require.Contains(t, events[0]["error"], peerErr.Error())
+	require.Equal(t, "retrying peer copy", events[1]["message"])
+	require.Equal(t, "demo/app:latest", events[1]["reference"])
+	require.Equal(t, "http://peer:5000", events[1]["peer"])
+	require.EqualValues(t, 2, events[1]["attempt"])
+	require.Equal(t, "artifact replicated from peer", events[2]["message"])
+	require.EqualValues(t, 2, events[2]["attempt"])
+}
+
+func TestPeerCopyFailureDoesNotLogARetryWhenRetriesAreOff(t *testing.T) {
+	peer := &recordingStore{}
+	local := &recordingStore{replicate: func(Store, []Artifact) error {
+		return errors.New("connection refused")
+	}}
+	filling, err := NewPeerFillingStore(local, func() []Store {
+		return []Store{LabelStore(peer, "http://peer:5000")}
+	}, PeerFillOptions{Timeout: time.Second, Retries: 0})
+	require.NoError(t, err)
+	var buf bytes.Buffer
+
+	err = filling.Replicate(logContext(&buf), &recordingStore{}, []Artifact{{Name: "demo/app", Tag: "latest"}})
+
+	require.Error(t, err)
+	events := logEvents(t, &buf)
+	require.Equal(t, "peer copy failed", events[0]["message"])
+	require.Equal(t, "demo/app:latest", events[0]["reference"])
+	require.Equal(t, "http://peer:5000", events[0]["peer"])
+	require.EqualValues(t, 1, events[0]["attempt"])
+	require.Contains(t, events[0]["error"], "connection refused")
+	for _, event := range events {
+		require.NotEqual(t, "retrying peer copy", event["message"])
+	}
+}
+
+func TestPeerFillingStoreLeavesTagUnsetWhenPeerDigestDiffers(t *testing.T) {
+	source, _, manifestDesc, _, _ := testArtifact(t)
+	destination := plainRegistry(t)
+	peer := &resolvedDigestSource{RegistryStore: source, resolved: manifestDesc}
+	filling, err := NewPeerFillingStore(destination, func() []Store {
+		return []Store{LabelStore(peer, "http://peer:5000")}
+	}, PeerFillOptions{Timeout: time.Second, Retries: 0})
+	require.NoError(t, err)
+	artifact := Artifact{
+		Name:   "team/app",
+		Tag:    "latest",
+		Digest: "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+	}
+
+	err = filling.Replicate(context.Background(), &recordingStore{}, []Artifact{artifact})
+
+	require.Error(t, err)
+	_, err = destination.Pull(context.Background(), Artifact{Name: "team/app", Tag: "latest"}, PullResourceManifest)
+	require.ErrorIs(t, err, errdef.ErrNotFound)
+	_, err = destination.Pull(context.Background(), Artifact{Name: "team/app", Digest: manifestDesc.Digest.String()}, PullResourceManifest)
+	require.ErrorIs(t, err, errdef.ErrNotFound)
+}
+
+func logContext(buf *bytes.Buffer) context.Context {
+	log := zerolog.New(buf)
+	return context.WithValue(context.Background(), logger.LoggerKey, &log)
+}
+
+func logEvents(t *testing.T, buf *bytes.Buffer) []map[string]any {
+	t.Helper()
+	raw := bytes.TrimSpace(buf.Bytes())
+	if len(raw) == 0 {
+		return nil
+	}
+	lines := bytes.Split(raw, []byte("\n"))
+	events := make([]map[string]any, 0, len(lines))
+	for _, line := range lines {
+		var event map[string]any
+		require.NoError(t, json.Unmarshal(line, &event))
+		events = append(events, event)
+	}
+	return events
 }
 
 func TestLabelStoreNamesThePeer(t *testing.T) {
