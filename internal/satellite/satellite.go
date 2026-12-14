@@ -8,28 +8,39 @@ import (
 	"github.com/container-registry/harbor-satellite/internal/satellite/events"
 	"github.com/container-registry/harbor-satellite/internal/satellite/scheduler"
 	"github.com/container-registry/harbor-satellite/internal/satellite/state"
+	"github.com/container-registry/harbor-satellite/internal/satellite/store"
 	"github.com/container-registry/harbor-satellite/internal/shared/logger"
 	"github.com/container-registry/harbor-satellite/pkg/config"
 )
 
 type Satellite struct {
-	cm             *config.ConfigManager
-	criResults     []runtime.CRIConfigResult
-	schedulers     []*scheduler.Scheduler
-	stateFilePath  string
-	storeRoot      string
-	stateProcess   *state.FetchAndReplicateStateProcess
-	eventscheduler *events.EventScheduler
+	cm               *config.ConfigManager
+	criResults       []runtime.CRIConfigResult
+	schedulers       []*scheduler.Scheduler
+	stateFilePath    string
+	storeRoot        string
+	desiredStateFile string
+	stateProcess     *state.FetchAndReplicateStateProcess
+	eventscheduler   *events.EventScheduler
+	localStore       store.Store
+	remoteStore      store.Store
 }
 
-func NewSatellite(cm *config.ConfigManager, criResults []runtime.CRIConfigResult, stateFilePath, storeRoot string, jq *events.EventScheduler) *Satellite {
+// SetStores supplies the same local and Harbor stores used by the proxy.
+func (s *Satellite) SetStores(localStore, remoteStore store.Store) {
+	s.localStore = localStore
+	s.remoteStore = remoteStore
+}
+
+func NewSatellite(cm *config.ConfigManager, criResults []runtime.CRIConfigResult, stateFilePath, storeRoot, desiredStateFile string, jq *events.EventScheduler) *Satellite {
 	return &Satellite{
-		cm:             cm,
-		criResults:     criResults,
-		schedulers:     make([]*scheduler.Scheduler, 0),
-		stateFilePath:  stateFilePath,
-		storeRoot:      storeRoot,
-		eventscheduler: jq,
+		cm:               cm,
+		criResults:       criResults,
+		schedulers:       make([]*scheduler.Scheduler, 0),
+		stateFilePath:    stateFilePath,
+		storeRoot:        storeRoot,
+		desiredStateFile: desiredStateFile,
+		eventscheduler:   jq,
 	}
 }
 
@@ -37,7 +48,8 @@ func (s *Satellite) Run(ctx context.Context) error {
 	log := logger.FromContext(ctx)
 	log.Info().Msg("Starting Satellite")
 
-	fetchAndReplicateStateProcess := state.NewFetchAndReplicateStateProcess(s.cm, s.stateFilePath, s.storeRoot, log)
+	fetchAndReplicateStateProcess := state.NewFetchAndReplicateStateProcess(s.cm, s.stateFilePath, s.storeRoot, s.desiredStateFile, log)
+	fetchAndReplicateStateProcess.SetStores(s.localStore, s.remoteStore)
 	s.stateProcess = fetchAndReplicateStateProcess
 
 	// Create ZTR scheduler if not already done
@@ -112,7 +124,9 @@ func (s *Satellite) Run(ctx context.Context) error {
 		return err
 	}
 
-	return ctx.Err()
+	// Run completes after starting the schedulers. The caller handles context
+	// cancellation and drains them during graceful shutdown.
+	return nil
 }
 
 func (s *Satellite) GetSchedulers() []*scheduler.Scheduler {

@@ -1,13 +1,17 @@
 package state
 
 import (
+	"context"
+	"net/http/httptest"
 	"path/filepath"
 	"testing"
 
 	"github.com/container-registry/harbor-satellite/internal/satellite/store"
 	"github.com/container-registry/harbor-satellite/pkg/config"
+	"github.com/google/go-containerregistry/pkg/registry"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
+	"oras.land/oras-go/v2/errdef"
 )
 
 func TestSetupReplicationSelectsStore(t *testing.T) {
@@ -44,23 +48,160 @@ func TestSetupReplicationSelectsStore(t *testing.T) {
 		return cm
 	}
 
+	t.Run("enabled peers wrap the local store", func(t *testing.T) {
+		cm := newManager(t, false)
+		cm.With(func(cfg *config.Config) {
+			cfg.AppConfig.PeerDistribution = config.PeerDistributionConfig{
+				Enabled:      true,
+				ReachoutSats: "global",
+				StaticPeers: []config.PeerDescriptor{{
+					ID:  "sat-a",
+					URL: "http://127.0.0.1:8585",
+				}},
+			}
+		})
+		process := &FetchAndReplicateStateProcess{cm: cm, storeRoot: t.TempDir()}
+
+		storage, _, _, _, _, _, _, _, err := process.setupReplication()
+		require.NoError(t, err)
+		require.IsType(t, &store.PeerFillingStore{}, storage)
+	})
+
 	t.Run("default uses local OCI store", func(t *testing.T) {
 		root := t.TempDir()
 		process := &FetchAndReplicateStateProcess{cm: newManager(t, false), storeRoot: root}
 
-		storage, _, _, _, destination, _, _, err := process.setupReplication()
+		storage, source, _, _, _, destination, _, _, err := process.setupReplication()
 		require.NoError(t, err)
 		require.IsType(t, &store.OCIStore{}, storage)
+		require.IsType(t, &store.RegistryStore{}, source)
+		require.Equal(t, root, destination)
+	})
+
+	t.Run("default reuses injected local OCI store", func(t *testing.T) {
+		root := t.TempDir()
+		shared, err := store.NewOCIStore(root)
+		require.NoError(t, err)
+		remote, err := store.NewRegistryStore(store.RegistryOptions{Endpoint: "source.example.com"})
+		require.NoError(t, err)
+		process := &FetchAndReplicateStateProcess{cm: newManager(t, false), storeRoot: root}
+		process.SetStores(shared, remote)
+
+		storage, source, _, _, _, destination, _, _, err := process.setupReplication()
+		require.NoError(t, err)
+		require.Same(t, shared, storage)
+		require.Same(t, remote, source)
 		require.Equal(t, root, destination)
 	})
 
 	t.Run("BYO uses remote registry store", func(t *testing.T) {
 		process := &FetchAndReplicateStateProcess{cm: newManager(t, true), storeRoot: t.TempDir()}
 
-		storage, _, _, _, destination, _, _, err := process.setupReplication()
+		storage, source, _, _, _, destination, _, _, err := process.setupReplication()
 		require.NoError(t, err)
 		require.IsType(t, &store.RegistryStore{}, storage)
+		require.IsType(t, &store.RegistryStore{}, source)
 		require.Equal(t, "destination.example.com", destination)
+	})
+
+	t.Run("BYO reuses injected stores", func(t *testing.T) {
+		root := t.TempDir()
+		shared, err := store.NewOCIStore(root)
+		require.NoError(t, err)
+		remote, err := store.NewRegistryStore(store.RegistryOptions{Endpoint: "source.example.com"})
+		require.NoError(t, err)
+		process := &FetchAndReplicateStateProcess{cm: newManager(t, true), storeRoot: root}
+		process.SetStores(shared, remote)
+
+		storage, source, _, _, _, _, _, _, err := process.setupReplication()
+		require.NoError(t, err)
+		require.Same(t, shared, storage)
+		require.Same(t, remote, source)
+	})
+
+	plainRegistry := httptest.NewServer(registry.New())
+	t.Cleanup(plainRegistry.Close)
+	secureRegistry := httptest.NewTLSServer(registry.New())
+	t.Cleanup(secureRegistry.Close)
+	for _, scenario := range []struct {
+		name, sourceURL, destinationURL string
+	}{
+		{"HTTP source and HTTPS destination", plainRegistry.URL, secureRegistry.URL},
+		{"HTTPS source and HTTP destination", secureRegistry.URL, plainRegistry.URL},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			cm := newManager(t, true)
+			cm.With(
+				config.SetUseUnsecure(false),
+				config.SetStateAuth("source-user", "source-password", config.URL(scenario.sourceURL)),
+				config.SetLocalRegistryURL(scenario.destinationURL),
+				func(cfg *config.Config) { cfg.AppConfig.TLS.SkipVerify = true },
+			)
+			process := &FetchAndReplicateStateProcess{cm: cm, storeRoot: t.TempDir()}
+			destination, source, _, _, _, _, _, _, err := process.setupReplication()
+			require.NoError(t, err)
+			artifact := store.Artifact{Name: "team/app", Tag: "missing"}
+			for _, contentStore := range []store.Store{source, destination} {
+				_, err := contentStore.Pull(context.Background(), artifact, store.PullResourceManifest)
+				require.ErrorIs(t, err, errdef.ErrNotFound, "request should reach the registry using its own transport")
+			}
+		})
+	}
+}
+
+func TestPeerStoreTransportFollowsPeerURL(t *testing.T) {
+	plain := httptest.NewServer(registry.New())
+	t.Cleanup(plain.Close)
+	secure := httptest.NewTLSServer(registry.New())
+	t.Cleanup(secure.Close)
+
+	artifact := store.Artifact{Name: "team/app", Tag: "missing"}
+	pull := func(t *testing.T, peerURL string, skipVerify bool) {
+		t.Helper()
+		dir := t.TempDir()
+		cm, err := config.NewConfigManager(
+			filepath.Join(dir, "config.json"),
+			filepath.Join(dir, "prev.json"),
+			"token",
+			"http://gc:8080",
+			false,
+			&config.Config{
+				StateConfig: config.StateConfig{
+					RegistryCredentials: config.RegistryCredentials{
+						URL:      "https://source.example.com",
+						Username: "source-user",
+						Password: "source-password",
+					},
+					StateURL: "https://source.example.com/satellite/state:latest",
+				},
+				AppConfig: config.AppConfig{UseUnsecure: true},
+			},
+		)
+		require.NoError(t, err)
+		cm.With(func(cfg *config.Config) {
+			cfg.AppConfig.PeerDistribution = config.PeerDistributionConfig{
+				Enabled:      true,
+				ReachoutSats: "global",
+				StaticPeers: []config.PeerDescriptor{{
+					ID:  "sat-a",
+					URL: config.URL(peerURL),
+					TLS: config.TLSConfig{SkipVerify: skipVerify},
+				}},
+			}
+		})
+
+		process := &FetchAndReplicateStateProcess{cm: cm, storeRoot: t.TempDir()}
+		peerStores := process.peerStores()
+		require.Len(t, peerStores, 1)
+		_, err = peerStores[0].Pull(context.Background(), artifact, store.PullResourceManifest)
+		require.ErrorIs(t, err, errdef.ErrNotFound)
+	}
+
+	t.Run("https peer stays on TLS when use_unsecure is set", func(t *testing.T) {
+		pull(t, secure.URL, true)
+	})
+	t.Run("http peer stays on plain HTTP", func(t *testing.T) {
+		pull(t, plain.URL, false)
 	})
 }
 
@@ -263,23 +404,6 @@ func TestGetChanges(t *testing.T) {
 	})
 }
 
-func TestContains(t *testing.T) {
-	t.Run("item in slice returns true", func(t *testing.T) {
-		slice := []string{"a", "b", "c"}
-		require.True(t, contains(slice, "b"))
-	})
-
-	t.Run("item not in slice returns false", func(t *testing.T) {
-		slice := []string{"a", "b", "c"}
-		require.False(t, contains(slice, "d"))
-	})
-
-	t.Run("empty slice returns false", func(t *testing.T) {
-		var slice []string
-		require.False(t, contains(slice, "a"))
-	})
-}
-
 func TestFetchEntitiesFromState(t *testing.T) {
 	t.Run("multiple artifacts with multiple tags", func(t *testing.T) {
 		state := &State{
@@ -365,5 +489,35 @@ func TestRemoveNullTagArtifacts(t *testing.T) {
 		result := process.RemoveNullTagArtifacts(state)
 
 		require.Len(t, result.GetArtifacts(), 1)
+	})
+}
+
+func TestUpdateStateMap(t *testing.T) {
+	t.Run("add new state and remove old", func(t *testing.T) {
+		process := &FetchAndReplicateStateProcess{
+			stateMap: []StateMap{
+				{url: "url1"},
+				{url: "url2"},
+			},
+		}
+		newStates := []string{"url2", "url3"}
+		changed := process.updateStateMap(newStates)
+		require.True(t, changed)
+		require.Len(t, process.stateMap, 2)
+		require.Equal(t, "url2", process.stateMap[0].url)
+		require.Equal(t, "url3", process.stateMap[1].url)
+	})
+
+	t.Run("no change", func(t *testing.T) {
+		process := &FetchAndReplicateStateProcess{
+			stateMap: []StateMap{
+				{url: "url2"},
+				{url: "url3"},
+			},
+		}
+		newStates := []string{"url2", "url3"}
+		changed := process.updateStateMap(newStates)
+		require.False(t, changed)
+		require.Len(t, process.stateMap, 2)
 	})
 }
