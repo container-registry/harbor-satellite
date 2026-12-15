@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -124,7 +125,11 @@ func (s *Server) AuthMiddleware(next http.Handler) http.Handler {
 // account lockout rules as the login handler: a locked account is rejected
 // before the password is checked, a failed attempt is recorded, and a
 // successful one clears earlier failures. Failures are audited like Login.
+// Attempts for one username run one at a time, see loginGuard.
 func (s *Server) authenticateBasicUser(r *http.Request, username, password string) (AuthUser, bool, error) {
+	unlock := s.loginGuard.lock(username)
+	defer unlock()
+
 	lockout, err := s.loadLoginLockout(r.Context(), username)
 	if err != nil {
 		return AuthUser{}, false, err
@@ -136,7 +141,7 @@ func (s *Server) authenticateBasicUser(r *http.Request, username, password strin
 	}
 
 	dbUser, lookupErr := s.dbQueries.GetUserByUsername(r.Context(), username)
-	if knownUser := lookupErr == nil; !knownUser {
+	if errors.Is(lookupErr, sql.ErrNoRows) {
 		// Unknown usernames are not counted: /api/* is not rate limited, so
 		// counting them would let any client grow login_attempts without
 		// bound, and only existing accounts can be locked. The password is
@@ -145,6 +150,9 @@ func (s *Server) authenticateBasicUser(r *http.Request, username, password strin
 		_ = auth.VerifyPassword(password, crypto.TimingMitigationHash)
 		s.auditBasicAuthFailure(r, username, auditlog.ReasonUnknownUser)
 		return AuthUser{}, false, nil
+	}
+	if lookupErr != nil {
+		return AuthUser{}, false, lookupErr
 	}
 
 	if !auth.VerifyPassword(password, dbUser.PasswordHash) {

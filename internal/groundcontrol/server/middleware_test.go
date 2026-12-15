@@ -4,12 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -564,4 +566,116 @@ func TestAuthMiddleware_BasicAuthFailedAttemptSurvivesClientDisconnect(t *testin
 	require.Equal(t, http.StatusUnauthorized, rec.Code)
 	require.False(t, nextCalled)
 	require.NoError(t, mock.ExpectationsWereMet(), "the failed attempt must be recorded and lock the account after the client is gone")
+}
+
+func TestAuthMiddleware_BasicAuthUserLookupErrorIsNotUnknownUser(t *testing.T) {
+	server, mock := newMockServerWithAuth(t)
+	spy := spyOnDB(server)
+	auditEvents := withFileAudit(t, server)
+
+	mock.ExpectQuery("SELECT .+ FROM login_attempts").
+		WithArgs("testuser").
+		WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT .+ FROM users WHERE username").
+		WithArgs("testuser").
+		WillReturnError(errors.New("connection reset by peer"))
+
+	rec, nextCalled := serveAuthMiddleware(server, userBasicAuthRequest("testuser", "SecurePass1"))
+
+	require.Equal(t, http.StatusInternalServerError, rec.Code, "a failed user lookup is a server error, not an unknown username")
+	require.False(t, nextCalled)
+	require.NoError(t, mock.ExpectationsWereMet())
+	require.Empty(t, spy.writes)
+	for _, event := range auditEvents() {
+		require.NotEqual(t, string(auditlog.ReasonUnknownUser), event["reason"], "a failed user lookup must not be audited as an unknown username")
+	}
+}
+
+// expectFifthFailureThenLocked sets up two attempts for testuser in order: the
+// first fails the password check with four failures already recorded, so it
+// records the fifth and locks the account; the second then finds the account
+// locked. sqlmock checks the order, so two attempts whose queries interleave
+// fail the expectations.
+func expectFifthFailureThenLocked(t *testing.T, mock sqlmock.Sqlmock) {
+	t.Helper()
+
+	mock.ExpectQuery("SELECT .+ FROM login_attempts").
+		WithArgs("testuser").
+		WillReturnRows(loginAttemptRows(4, sql.NullTime{}))
+	mock.ExpectQuery("SELECT .+ FROM users WHERE username").
+		WithArgs("testuser").
+		WillReturnRows(userRow(t, "SecurePass1"))
+	mock.ExpectQuery("INSERT INTO login_attempts").
+		WithArgs("testuser").
+		WillReturnRows(loginAttemptRows(5, sql.NullTime{}))
+	mock.ExpectExec("UPDATE login_attempts").
+		WithArgs("testuser", sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT .+ FROM login_attempts").
+		WithArgs("testuser").
+		WillReturnRows(loginAttemptRows(5, sql.NullTime{Time: time.Now().Add(10 * time.Minute), Valid: true}))
+}
+
+// runConcurrently starts every attempt at the same moment and waits for all.
+func runConcurrently(attempts ...func()) {
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, attempt := range attempts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			attempt()
+		}()
+	}
+	close(start)
+	wg.Wait()
+}
+
+func TestAuthMiddleware_BasicAuthConcurrentAttemptsCannotPassLockout(t *testing.T) {
+	server, mock := newMockServerWithAuth(t)
+	expectFifthFailureThenLocked(t, mock)
+
+	var codes [2]int
+	runConcurrently(
+		func() {
+			rec, _ := serveAuthMiddleware(server, userBasicAuthRequest("testuser", "WrongPass1"))
+			codes[0] = rec.Code
+		},
+		func() {
+			rec, _ := serveAuthMiddleware(server, userBasicAuthRequest("testuser", "WrongPass2"))
+			codes[1] = rec.Code
+		},
+	)
+
+	require.Equal(t, [2]int{http.StatusUnauthorized, http.StatusUnauthorized}, codes)
+	require.NoError(t, mock.ExpectationsWereMet(), "the second attempt must see the lock written by the first, not check its password alongside it")
+}
+
+func TestLoginGuardReleasesUsernames(t *testing.T) {
+	var guard loginGuard
+
+	unlockA := guard.lock("alice")
+	unlockB := guard.lock("bob")
+
+	acquired := make(chan struct{})
+	go func() {
+		unlock := guard.lock("alice")
+		close(acquired)
+		unlock()
+	}()
+
+	select {
+	case <-acquired:
+		t.Fatal("a second attempt for the same username must wait")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	unlockA()
+	<-acquired
+	unlockB()
+
+	guard.mu.Lock()
+	defer guard.mu.Unlock()
+	require.Empty(t, guard.users, "released usernames must not stay in memory")
 }

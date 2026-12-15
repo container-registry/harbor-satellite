@@ -266,6 +266,7 @@ func TestDeleteUserHandler(t *testing.T) {
 func TestLoginHandler(t *testing.T) {
 	t.Run("success returns token", func(t *testing.T) {
 		server, mock := newMockServerWithAuth(t)
+		spy := spyOnDB(server)
 		now := time.Now().UTC().Truncate(time.Second)
 
 		hash, err := auth.HashPassword("SecurePass1")
@@ -294,6 +295,30 @@ func TestLoginHandler(t *testing.T) {
 		require.Equal(t, http.StatusOK, rr.Code)
 		require.Contains(t, rr.Body.String(), "token")
 		require.NoError(t, mock.ExpectationsWereMet())
+		for _, query := range spy.writes {
+			require.NotContains(t, query, "login_attempts", "a login with no earlier failures must not reset login_attempts")
+		}
+	})
+
+	t.Run("concurrent wrong passwords cannot pass the lockout", func(t *testing.T) {
+		server, mock := newMockServerWithAuth(t)
+		expectFifthFailureThenLocked(t, mock)
+
+		login := func(password string, code *int) func() {
+			return func() {
+				body := mustMarshalJSON(t, LoginRequest{Username: "testuser", Password: password})
+				rr := httptest.NewRecorder()
+				server.Login(rr, httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(body)))
+				*code = rr.Code
+			}
+		}
+
+		var first, second int
+		runConcurrently(login("WrongPass1", &first), login("WrongPass2", &second))
+
+		require.Equal(t, http.StatusUnauthorized, first)
+		require.Equal(t, http.StatusUnauthorized, second)
+		require.NoError(t, mock.ExpectationsWereMet(), "the second attempt must see the lock written by the first, not check its password alongside it")
 	})
 
 	t.Run("success clears earlier failed attempts", func(t *testing.T) {

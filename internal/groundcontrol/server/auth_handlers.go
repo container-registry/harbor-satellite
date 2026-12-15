@@ -41,6 +41,11 @@ func (s *Server) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Attempts for one username run one at a time, so a burst of guesses
+	// cannot pass the lockout check before any failure is recorded.
+	unlock := s.loginGuard.lock(req.Username)
+	defer unlock()
+
 	// Check if account is locked
 	lockout, err := s.loadLoginLockout(r.Context(), req.Username)
 	if err != nil {
@@ -240,6 +245,7 @@ func (s *Server) recordFailedAttempt(r *http.Request, username string) {
 
 	attempts, err := s.dbQueries.UpsertLoginAttempt(ctx, username)
 	if err != nil {
+		log.Printf("Failed to record failed login for %s: %v", username, err)
 		return
 	}
 
