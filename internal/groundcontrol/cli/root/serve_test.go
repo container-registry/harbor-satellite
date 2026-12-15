@@ -2,16 +2,22 @@ package root
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -245,4 +251,72 @@ func receive[T any](t *testing.T, ch <-chan T) T {
 	}
 	var zero T
 	return zero
+}
+
+// newTestCertificate returns a certificate for 127.0.0.1 and its PEM encoded files.
+func newTestCertificate(t *testing.T, commonName string) (tls.Certificate, []byte, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	require.NoError(t, err)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: commonName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	require.NoError(t, err)
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	certificate, err := tls.X509KeyPair(certPEM, keyPEM)
+	require.NoError(t, err)
+	return certificate, certPEM, keyPEM
+}
+
+// A client that connects by IP address sends no server name. It must receive the
+// renewed certificate from the watcher, not the copy that was read at startup.
+func TestServeTLSServesReloadedCertificateWithoutServerName(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	startupCert, certPEM, keyPEM := newTestCertificate(t, "startup")
+	renewedCert, _, _ := newTestCertificate(t, "renewed")
+	dir := t.TempDir()
+	certFile, keyFile := filepath.Join(dir, "server.crt"), filepath.Join(dir, "server.key")
+	require.NoError(t, os.WriteFile(certFile, certPEM, 0o600))
+	require.NoError(t, os.WriteFile(keyFile, keyPEM, 0o600))
+
+	var current atomic.Pointer[tls.Certificate]
+	current.Store(&startupCert)
+	started := make(chan string, 1)
+	result := &server.ServerResult{
+		AppServer: &server.Server{},
+		TLSConfig: &server.ServerTLSConfig{Enabled: true, CertFile: certFile, KeyFile: keyFile},
+		Server: &http.Server{
+			Addr: "127.0.0.1:0", ReadHeaderTimeout: time.Second,
+			BaseContext: func(listener net.Listener) context.Context {
+				started <- listener.Addr().String()
+				return context.Background()
+			},
+			TLSConfig: &tls.Config{
+				MinVersion:     tls.VersionTLS12,
+				GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return current.Load(), nil },
+			},
+		},
+	}
+	done := make(chan error, 1)
+	go func() { done <- serveHTTP(ctx, io.Discard, result, time.Second) }()
+	address := receive(t, started)
+
+	current.Store(&renewedCert)
+	connection, err := tls.Dial("tcp", address, &tls.Config{InsecureSkipVerify: true}) //nolint:gosec // The test only reads the certificate that was served.
+	require.NoError(t, err)
+	require.Equal(t, "renewed", connection.ConnectionState().PeerCertificates[0].Subject.CommonName)
+	require.NoError(t, connection.Close())
+
+	cancel()
+	require.NoError(t, receive(t, done))
 }

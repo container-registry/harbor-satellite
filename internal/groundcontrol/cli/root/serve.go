@@ -118,7 +118,13 @@ func listenAndServe(out io.Writer, result *server.ServerResult) error {
 		return result.Server.ListenAndServeTLS("", "")
 	case result.TLSConfig != nil && result.TLSConfig.Enabled:
 		_, _ = fmt.Fprintf(out, "Starting Ground Control with TLS on %s\n", result.Server.Addr)
-		return result.Server.ListenAndServeTLS(result.TLSConfig.CertFile, result.TLSConfig.KeyFile)
+		certFile, keyFile := result.TLSConfig.CertFile, result.TLSConfig.KeyFile
+		if result.Server.TLSConfig != nil && result.Server.TLSConfig.GetCertificate != nil {
+			// Passing the files would load a fixed copy that clients without a server
+			// name keep receiving after the certificate watcher reloads a renewed one.
+			certFile, keyFile = "", ""
+		}
+		return result.Server.ListenAndServeTLS(certFile, keyFile)
 	default:
 		_, _ = fmt.Fprintf(out, "Starting Ground Control on %s\n", result.Server.Addr)
 		return result.Server.ListenAndServe()
