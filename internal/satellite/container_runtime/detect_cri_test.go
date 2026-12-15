@@ -39,6 +39,38 @@ func TestParseMirrorFlags(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "empty registry",
+			mirrors: []string{"containerd:"},
+			wantErr: true,
+		},
+		{
+			name:    "trailing comma",
+			mirrors: []string{"containerd:docker.io,"},
+			wantErr: true,
+		},
+		{
+			name:    "empty registry in list",
+			mirrors: []string{"containerd:docker.io,,quay.io"},
+			wantErr: true,
+		},
+		{
+			name:    "empty CRI",
+			mirrors: []string{":docker.io"},
+			wantErr: true,
+		},
+		{
+			name:    "whitespace-only registry",
+			mirrors: []string{"containerd:   "},
+			wantErr: true,
+		},
+		{
+			name:    "whitespace is trimmed",
+			mirrors: []string{" containerd : docker.io , quay.io "},
+			want: []CRIConfig{
+				{CRI: CRIContainerd, Registries: []string{"docker.io", "quay.io"}},
+			},
+		},
+		{
 			name:    "empty input",
 			mirrors: []string{},
 			want:    nil,

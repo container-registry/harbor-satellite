@@ -64,9 +64,25 @@ func parseMirrorFlags(mirrors []string) ([]CRIConfig, error) {
 		if len(parts) != 2 {
 			return nil, fmt.Errorf("invalid mirror format: %s", entry)
 		}
+
+		cri := strings.TrimSpace(parts[0])
+		if cri == "" {
+			return nil, fmt.Errorf("invalid mirror format %q: CRI type is empty", entry)
+		}
+
+		registries := make([]string, 0, len(parts[1]))
+		for _, registry := range strings.Split(parts[1], ",") {
+			registry = strings.TrimSpace(registry)
+			if registry == "" {
+				return nil, fmt.Errorf("invalid mirror format %q: registry is empty", entry)
+			}
+
+			registries = append(registries, registry)
+		}
+
 		configs = append(configs, CRIConfig{
-			CRI:        CRIType(parts[0]),
-			Registries: strings.Split(parts[1], ","),
+			CRI:        CRIType(cri),
+			Registries: registries,
 		})
 	}
 
