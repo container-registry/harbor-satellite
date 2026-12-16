@@ -42,6 +42,7 @@ type Server struct {
 	passwordPolicy  auth.PasswordPolicy
 	sessionDuration time.Duration
 	lockoutDuration time.Duration
+	loginGuard      loginGuard
 
 	// Satellite status
 	staleThreshold time.Duration
