@@ -659,10 +659,15 @@ func TestLoginGuardReleasesUsernames(t *testing.T) {
 	unlockB := guard.lock("bob")
 
 	acquired := make(chan struct{})
+	// Closed after the waiter releases "alice". The acquire signal is not
+	// enough: it fires before unlock, so the map check below would race the
+	// delete and could still see the username.
+	done := make(chan struct{})
 	go func() {
 		unlock := guard.lock("alice")
 		close(acquired)
 		unlock()
+		close(done)
 	}()
 
 	select {
@@ -674,6 +679,7 @@ func TestLoginGuardReleasesUsernames(t *testing.T) {
 	unlockA()
 	<-acquired
 	unlockB()
+	<-done
 
 	guard.mu.Lock()
 	defer guard.mu.Unlock()
