@@ -78,6 +78,16 @@ func TestSetupReplicationSelectsStore(t *testing.T) {
 		require.Equal(t, root, destination)
 	})
 
+	t.Run("default reuses the opened OCI store on the next setup", func(t *testing.T) {
+		process := &FetchAndReplicateStateProcess{cm: newManager(t, false), storeRoot: t.TempDir()}
+
+		first, _, _, _, _, _, _, _, err := process.setupReplication()
+		require.NoError(t, err)
+		second, _, _, _, _, _, _, _, err := process.setupReplication()
+		require.NoError(t, err)
+		require.Same(t, first, second)
+	})
+
 	t.Run("default reuses injected local OCI store", func(t *testing.T) {
 		root := t.TempDir()
 		shared, err := store.NewOCIStore(root)
