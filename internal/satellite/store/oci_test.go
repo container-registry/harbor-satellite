@@ -101,9 +101,146 @@ func TestOCIStoreResolvesRetainedManifestByDigestWithinRepository(t *testing.T) 
 	desc, err := local.Pull(context.Background(), digestRef, PullResourceManifest)
 	require.NoError(t, err)
 	require.Equal(t, manifestDesc.Digest, desc.Digest)
+	require.Equal(t, manifestDesc.MediaType, desc.MediaType)
 
 	_, err = local.Pull(context.Background(), Artifact{Name: "another/app", Tag: manifestDesc.Digest.String()}, PullResourceManifest)
 	require.ErrorIs(t, err, errdef.ErrNotFound)
+}
+
+func TestOCIStoreMultiArchChildManifestPreservesMediaTypeAndRejectsBlobs(t *testing.T) {
+	remote, fixture := multiArchFixture(t, []byte("standalone-blob-payload"))
+	root := t.TempDir()
+	local, err := NewOCIStore(root)
+	require.NoError(t, err)
+	require.NoError(t, local.Replicate(context.Background(), remote, []Artifact{
+		{Name: "team/app", Tag: "latest"},
+		{Name: "team/app", Digest: fixture.standalone.Digest.String()},
+	}))
+
+	// Warm provenance cache right after Replicate.
+	assertMultiArchPulls(t, local, fixture)
+
+	// Cold store reopen (simulates process restart / post-GC provenance miss).
+	closeLock(local.lock)
+	reopened, err := NewOCIStore(root)
+	require.NoError(t, err)
+	t.Cleanup(func() { closeLock(reopened.lock) })
+	assertMultiArchPulls(t, reopened, fixture)
+
+	// Removing the parent tag must evict provenance and child manifest resolution.
+	require.NoError(t, reopened.Delete(context.Background(), []Artifact{{Name: "team/app", Tag: "latest"}}))
+	_, err = reopened.Pull(context.Background(), Artifact{Name: "team/app", Tag: fixture.child.Digest.String()}, PullResourceManifest)
+	require.ErrorIs(t, err, errdef.ErrNotFound)
+}
+
+func TestOCIStoreRetaggingEvictsReplacedChildManifestProvenance(t *testing.T) {
+	remote, fixture := multiArchFixture(t, []byte("unused-standalone"))
+	local, err := NewOCIStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { closeLock(local.lock) })
+
+	require.NoError(t, local.Replicate(context.Background(), remote, []Artifact{{Name: "team/app", Tag: "latest"}}))
+	_, err = local.Pull(context.Background(), Artifact{Name: "team/app", Tag: fixture.child.Digest.String()}, PullResourceManifest)
+	require.NoError(t, err)
+
+	opts, err := remote.options()
+	require.NoError(t, err)
+	repo, err := orasremote.NewRepository(normalizeRegistry(opts.Endpoint) + "/team/app")
+	require.NoError(t, err)
+	repo.PlainHTTP = opts.PlainHTTP
+
+	newConfig := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, []byte(`{"architecture":"arm64","os":"linux"}`))
+	newManifestBody, err := json.Marshal(ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest,
+		Config: newConfig, Layers: []ocispec.Descriptor{fixture.layer},
+	})
+	require.NoError(t, err)
+	newManifest := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, newManifestBody)
+	require.NoError(t, repo.Push(context.Background(), newConfig, bytes.NewReader([]byte(`{"architecture":"arm64","os":"linux"}`))))
+	require.NoError(t, repo.PushReference(context.Background(), newManifest, bytes.NewReader(newManifestBody), "latest"))
+
+	require.NoError(t, local.Replicate(context.Background(), remote, []Artifact{{Name: "team/app", Tag: "latest"}}))
+	_, err = local.Pull(context.Background(), Artifact{Name: "team/app", Tag: fixture.child.Digest.String()}, PullResourceManifest)
+	require.ErrorIs(t, err, errdef.ErrNotFound)
+}
+
+type multiArchFixtureDescriptors struct {
+	index      ocispec.Descriptor
+	child      ocispec.Descriptor
+	config     ocispec.Descriptor
+	layer      ocispec.Descriptor
+	standalone ocispec.Descriptor
+}
+
+func multiArchFixture(t *testing.T, standalone []byte) (*RegistryStore, multiArchFixtureDescriptors) {
+	t.Helper()
+	server := httptest.NewServer(registry.New())
+	t.Cleanup(server.Close)
+	address := strings.TrimPrefix(server.URL, "http://")
+	repo, err := orasremote.NewRepository(address + "/team/app")
+	require.NoError(t, err)
+	repo.PlainHTTP = true
+
+	layer := []byte("multiarch-child-layer")
+	layerDesc := content.NewDescriptorFromBytes("application/vnd.example.layer.v1", layer)
+	configPayload := []byte(`{"architecture":"amd64","os":"linux"}`)
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, configPayload)
+	childPayload, err := json.Marshal(ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: ocispec.MediaTypeImageManifest,
+		Config:    configDesc,
+		Layers:    []ocispec.Descriptor{layerDesc},
+	})
+	require.NoError(t, err)
+	childDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, childPayload)
+	childDesc.Platform = &ocispec.Platform{Architecture: "amd64", OS: "linux"}
+	indexPayload, err := json.Marshal(ocispec.Index{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: ocispec.MediaTypeImageIndex,
+		Manifests: []ocispec.Descriptor{childDesc},
+	})
+	require.NoError(t, err)
+	indexDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, indexPayload)
+	standaloneDesc := content.NewDescriptorFromBytes("application/octet-stream", standalone)
+
+	require.NoError(t, repo.Push(context.Background(), layerDesc, bytes.NewReader(layer)))
+	require.NoError(t, repo.Push(context.Background(), configDesc, bytes.NewReader(configPayload)))
+	require.NoError(t, repo.Push(context.Background(), childDesc, bytes.NewReader(childPayload)))
+	require.NoError(t, repo.PushReference(context.Background(), indexDesc, bytes.NewReader(indexPayload), "latest"))
+	require.NoError(t, repo.Push(context.Background(), standaloneDesc, bytes.NewReader(standalone)))
+
+	remote, err := NewRegistryStore(RegistryOptions{Endpoint: address, PlainHTTP: true})
+	require.NoError(t, err)
+	return remote, multiArchFixtureDescriptors{
+		index: indexDesc, child: childDesc, config: configDesc, layer: layerDesc, standalone: standaloneDesc,
+	}
+}
+
+func assertMultiArchPulls(t *testing.T, s *OCIStore, fixture multiArchFixtureDescriptors) {
+	t.Helper()
+	resolvedIndex, err := s.Pull(context.Background(), Artifact{Name: "team/app", Tag: "latest"}, PullResourceManifest)
+	require.NoError(t, err)
+	require.Equal(t, fixture.index.MediaType, resolvedIndex.MediaType)
+
+	resolvedChild, err := s.Pull(context.Background(), Artifact{Name: "team/app", Tag: fixture.child.Digest.String()}, PullResourceManifest)
+	require.NoError(t, err)
+	require.Equal(t, fixture.child.MediaType, resolvedChild.MediaType)
+	require.Equal(t, fixture.child.Digest, resolvedChild.Digest)
+	require.Equal(t, fixture.child.Size, resolvedChild.Size)
+
+	for _, invalid := range []Artifact{
+		{Name: "team/app", Tag: fixture.layer.Digest.String()},
+		{Name: "team/app", Tag: fixture.config.Digest.String()},
+		{Name: "team/app", Tag: fixture.standalone.Digest.String()},
+		{Name: "other/app", Tag: fixture.child.Digest.String()},
+	} {
+		_, err = s.Pull(context.Background(), invalid, PullResourceManifest)
+		require.ErrorIs(t, err, errdef.ErrNotFound)
+	}
+
+	blobDesc, err := s.Pull(context.Background(), Artifact{Name: "team/app", Digest: fixture.standalone.Digest.String()}, PullResourceBlob)
+	require.NoError(t, err)
+	require.Equal(t, fixture.standalone.Digest, blobDesc.Digest)
 }
 
 func TestOCIStoreDeleteRetainsSharedContentAndMissingDeleteIsIdempotent(t *testing.T) {
