@@ -63,10 +63,7 @@ func (s *OCIStore) Pull(ctx context.Context, artifact Artifact, resource PullRes
 	switch resource {
 	case PullResourceManifest:
 		if desc, err := s.store.Resolve(ctx, artifact.Reference()); err == nil {
-			if !isManifestMediaType(desc.MediaType) {
-				return ocispec.Descriptor{}, errdef.ErrNotFound
-			}
-			return desc, nil
+			return s.ensureManifest(ctx, desc)
 		} else if !errors.Is(err, errdef.ErrNotFound) {
 			return ocispec.Descriptor{}, err
 		}
@@ -78,17 +75,10 @@ func (s *OCIStore) Pull(ctx context.Context, artifact Artifact, resource PullRes
 		if err != nil {
 			return ocispec.Descriptor{}, err
 		}
-		if !known || !isManifestMediaType(desc.MediaType) {
+		if !known {
 			return ocispec.Descriptor{}, errdef.ErrNotFound
 		}
-		exists, err := s.store.Exists(ctx, desc)
-		if err != nil {
-			return ocispec.Descriptor{}, err
-		}
-		if !exists {
-			return ocispec.Descriptor{}, errdef.ErrNotFound
-		}
-		return desc, nil
+		return s.ensureManifest(ctx, desc)
 	case PullResourceBlob:
 		if desc, err := s.store.Resolve(ctx, artifact.Reference()); err == nil {
 			return desc, nil
@@ -387,6 +377,8 @@ func (s *OCIStore) publish(ctx context.Context, staged stagedArtifact, artifact 
 	if err := s.store.Tag(ctx, staged.desc, artifact.Reference()); err != nil {
 		return fmt.Errorf("tag %s in OCI store: %w", artifact.Reference(), err)
 	}
+	// Replacing an existing tag leaves prior graph children unreachable via index.json.
+	s.clearRepositoryProvenance(artifact.Name)
 	if artifact.Tag == "" {
 		s.storeProvenance(artifact.Name, staged.desc)
 		return nil
@@ -477,6 +469,20 @@ func (s *OCIStore) Delete(ctx context.Context, artifacts []Artifact) error {
 	return nil
 }
 
+func (s *OCIStore) ensureManifest(ctx context.Context, desc ocispec.Descriptor) (ocispec.Descriptor, error) {
+	if !isManifestMediaType(desc.MediaType) {
+		return ocispec.Descriptor{}, errdef.ErrNotFound
+	}
+	exists, err := s.store.Exists(ctx, desc)
+	if err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	if !exists {
+		return ocispec.Descriptor{}, errdef.ErrNotFound
+	}
+	return desc, nil
+}
+
 func isManifestMediaType(mediaType string) bool {
 	switch mediaType {
 	case ocispec.MediaTypeImageManifest,
@@ -490,6 +496,16 @@ func isManifestMediaType(mediaType string) bool {
 	default:
 		return false
 	}
+}
+
+func (s *OCIStore) clearRepositoryProvenance(repository string) {
+	prefix := strings.Trim(repository, "/") + "\x00"
+	s.provenance.Range(func(key, _ any) bool {
+		if k, ok := key.(string); ok && strings.HasPrefix(k, prefix) {
+			s.provenance.Delete(key)
+		}
+		return true
+	})
 }
 
 func (s *OCIStore) storeProvenance(repository string, desc ocispec.Descriptor) {

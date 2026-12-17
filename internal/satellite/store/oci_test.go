@@ -133,6 +133,37 @@ func TestOCIStoreMultiArchChildManifestPreservesMediaTypeAndRejectsBlobs(t *test
 	require.ErrorIs(t, err, errdef.ErrNotFound)
 }
 
+func TestOCIStoreRetaggingEvictsReplacedChildManifestProvenance(t *testing.T) {
+	remote, fixture := multiArchFixture(t, []byte("unused-standalone"))
+	local, err := NewOCIStore(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { closeLock(local.lock) })
+
+	require.NoError(t, local.Replicate(context.Background(), remote, []Artifact{{Name: "team/app", Tag: "latest"}}))
+	_, err = local.Pull(context.Background(), Artifact{Name: "team/app", Tag: fixture.child.Digest.String()}, PullResourceManifest)
+	require.NoError(t, err)
+
+	opts, err := remote.options()
+	require.NoError(t, err)
+	repo, err := orasremote.NewRepository(normalizeRegistry(opts.Endpoint) + "/team/app")
+	require.NoError(t, err)
+	repo.PlainHTTP = opts.PlainHTTP
+
+	newConfig := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, []byte(`{"architecture":"arm64","os":"linux"}`))
+	newManifestBody, err := json.Marshal(ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2}, MediaType: ocispec.MediaTypeImageManifest,
+		Config: newConfig, Layers: []ocispec.Descriptor{fixture.layer},
+	})
+	require.NoError(t, err)
+	newManifest := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, newManifestBody)
+	require.NoError(t, repo.Push(context.Background(), newConfig, bytes.NewReader([]byte(`{"architecture":"arm64","os":"linux"}`))))
+	require.NoError(t, repo.PushReference(context.Background(), newManifest, bytes.NewReader(newManifestBody), "latest"))
+
+	require.NoError(t, local.Replicate(context.Background(), remote, []Artifact{{Name: "team/app", Tag: "latest"}}))
+	_, err = local.Pull(context.Background(), Artifact{Name: "team/app", Tag: fixture.child.Digest.String()}, PullResourceManifest)
+	require.ErrorIs(t, err, errdef.ErrNotFound)
+}
+
 type multiArchFixtureDescriptors struct {
 	index      ocispec.Descriptor
 	child      ocispec.Descriptor
