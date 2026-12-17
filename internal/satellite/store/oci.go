@@ -63,6 +63,9 @@ func (s *OCIStore) Pull(ctx context.Context, artifact Artifact, resource PullRes
 	switch resource {
 	case PullResourceManifest:
 		if desc, err := s.store.Resolve(ctx, artifact.Reference()); err == nil {
+			if !isManifestMediaType(desc.MediaType) {
+				return ocispec.Descriptor{}, errdef.ErrNotFound
+			}
 			return desc, nil
 		} else if !errors.Is(err, errdef.ErrNotFound) {
 			return ocispec.Descriptor{}, err
@@ -71,15 +74,18 @@ func (s *OCIStore) Pull(ctx context.Context, artifact Artifact, resource PullRes
 		if err := digest.Digest(identifier).Validate(); err != nil {
 			return ocispec.Descriptor{}, errdef.ErrNotFound
 		}
-		desc, err := s.store.Resolve(ctx, identifier)
+		desc, known, err := s.repositoryDescriptor(ctx, artifact.Name, digest.Digest(identifier))
 		if err != nil {
 			return ocispec.Descriptor{}, err
 		}
-		known, err := s.repositoryGraphContains(ctx, artifact.Name, desc.Digest)
+		if !known || !isManifestMediaType(desc.MediaType) {
+			return ocispec.Descriptor{}, errdef.ErrNotFound
+		}
+		exists, err := s.store.Exists(ctx, desc)
 		if err != nil {
 			return ocispec.Descriptor{}, err
 		}
-		if !known {
+		if !exists {
 			return ocispec.Descriptor{}, errdef.ErrNotFound
 		}
 		return desc, nil
@@ -93,7 +99,7 @@ func (s *OCIStore) Pull(ctx context.Context, artifact Artifact, resource PullRes
 		if err != nil {
 			return ocispec.Descriptor{}, err
 		}
-		known, err := s.repositoryGraphContains(ctx, artifact.Name, desc.Digest)
+		_, known, err := s.repositoryDescriptor(ctx, artifact.Name, desc.Digest)
 		if err != nil || !known {
 			if err != nil {
 				return ocispec.Descriptor{}, err
@@ -382,7 +388,7 @@ func (s *OCIStore) publish(ctx context.Context, staged stagedArtifact, artifact 
 		return fmt.Errorf("tag %s in OCI store: %w", artifact.Reference(), err)
 	}
 	if artifact.Tag == "" {
-		s.provenance.Store(provenanceKey(artifact.Name, staged.desc.Digest), struct{}{})
+		s.storeProvenance(artifact.Name, staged.desc)
 		return nil
 	}
 	if err := s.recordGraphProvenance(ctx, artifact.Name, staged.desc); err != nil {
@@ -471,21 +477,48 @@ func (s *OCIStore) Delete(ctx context.Context, artifacts []Artifact) error {
 	return nil
 }
 
+func isManifestMediaType(mediaType string) bool {
+	switch mediaType {
+	case ocispec.MediaTypeImageManifest,
+		ocispec.MediaTypeImageIndex,
+		"application/vnd.oci.artifact.manifest.v1+json",
+		"application/vnd.docker.distribution.manifest.v2+json",
+		"application/vnd.docker.distribution.manifest.list.v2+json",
+		"application/vnd.docker.distribution.manifest.v1+json",
+		"application/vnd.docker.distribution.manifest.v1+prettyjws":
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *OCIStore) storeProvenance(repository string, desc ocispec.Descriptor) {
+	key := provenanceKey(repository, desc.Digest)
+	if existing, ok := s.provenance.Load(key); ok {
+		if prev, valid := existing.(ocispec.Descriptor); valid && isManifestMediaType(prev.MediaType) && !isManifestMediaType(desc.MediaType) {
+			return
+		}
+	}
+	s.provenance.Store(key, desc)
+}
+
 func (s *OCIStore) recordGraphProvenance(ctx context.Context, repository string, root ocispec.Descriptor) error {
 	return walkDescriptorGraph(ctx, s.store, root, func(desc ocispec.Descriptor) error {
-		s.provenance.Store(provenanceKey(repository, desc.Digest), struct{}{})
+		s.storeProvenance(repository, desc)
 		return nil
 	})
 }
 
-func (s *OCIStore) repositoryGraphContains(ctx context.Context, repository string, wanted digest.Digest) (bool, error) {
-	if _, known := s.provenance.Load(provenanceKey(repository, wanted)); known {
-		return true, nil
+func (s *OCIStore) repositoryDescriptor(ctx context.Context, repository string, wanted digest.Digest) (ocispec.Descriptor, bool, error) {
+	if cached, known := s.provenance.Load(provenanceKey(repository, wanted)); known {
+		if desc, ok := cached.(ocispec.Descriptor); ok {
+			return desc, true, nil
+		}
 	}
 	var refs []string
+	base := strings.Trim(repository, "/")
 	err := s.store.Tags(ctx, "", func(tags []string) error {
 		for _, tag := range tags {
-			base := strings.Trim(repository, "/")
 			if strings.HasPrefix(tag, base+":") || strings.HasPrefix(tag, base+"@") {
 				refs = append(refs, tag)
 			}
@@ -493,28 +526,40 @@ func (s *OCIStore) repositoryGraphContains(ctx context.Context, repository strin
 		return nil
 	})
 	if err != nil {
-		return false, err
+		return ocispec.Descriptor{}, false, err
 	}
+	var (
+		matched ocispec.Descriptor
+		found   bool
+	)
 	for _, ref := range refs {
 		root, err := s.store.Resolve(ctx, ref)
 		if err != nil {
-			return false, err
+			return ocispec.Descriptor{}, false, err
 		}
 		err = walkDescriptorGraph(ctx, s.store, root, func(desc ocispec.Descriptor) error {
 			if desc.Digest == wanted {
-				return errGraphWalkComplete
+				matched = desc
+				found = true
+				if isManifestMediaType(desc.MediaType) {
+					return errGraphWalkComplete
+				}
 			}
 			return nil
 		})
 		if errors.Is(err, errGraphWalkComplete) {
-			s.provenance.Store(provenanceKey(repository, wanted), struct{}{})
-			return true, nil
+			s.storeProvenance(repository, matched)
+			return matched, true, nil
 		}
 		if err != nil {
-			return false, err
+			return ocispec.Descriptor{}, false, err
 		}
 	}
-	return false, nil
+	if found {
+		s.storeProvenance(repository, matched)
+		return matched, true, nil
+	}
+	return ocispec.Descriptor{}, false, nil
 }
 
 var errGraphWalkComplete = errors.New("descriptor graph walk complete")

@@ -510,4 +510,67 @@ func (writer *observingResponseWriter) bytes() []byte {
 	return append([]byte(nil), writer.body.Bytes()...)
 }
 
+func TestReplicaMultiArchChildManifestPreservesContentTypeAndRejectsBlobs(t *testing.T) {
+	handler, childDesc, childPayload, layerDesc, layer := replicaMultiArchHandler(t)
+
+	headResp := serve(handler, http.MethodHead, "/v2/team/app/manifests/"+childDesc.Digest.String(), nil)
+	require.Equal(t, http.StatusOK, headResp.Code)
+	require.Equal(t, ocispec.MediaTypeImageManifest, headResp.Header().Get("Content-Type"))
+	require.Equal(t, childDesc.Digest.String(), headResp.Header().Get("Docker-Content-Digest"))
+
+	getResp := serve(handler, http.MethodGet, "/v2/team/app/manifests/"+childDesc.Digest.String(), nil)
+	require.Equal(t, http.StatusOK, getResp.Code)
+	require.Equal(t, ocispec.MediaTypeImageManifest, getResp.Header().Get("Content-Type"))
+	require.Equal(t, childPayload, getResp.Body.Bytes())
+
+	layerAsManifest := serve(handler, http.MethodGet, "/v2/team/app/manifests/"+layerDesc.Digest.String(), nil)
+	require.Equal(t, http.StatusNotFound, layerAsManifest.Code)
+
+	blobResp := serve(handler, http.MethodGet, "/v2/team/app/blobs/"+layerDesc.Digest.String(), nil)
+	require.Equal(t, http.StatusOK, blobResp.Code)
+	require.Equal(t, layer, blobResp.Body.Bytes())
+}
+
+func replicaMultiArchHandler(t *testing.T) (http.Handler, ocispec.Descriptor, []byte, ocispec.Descriptor, []byte) {
+	t.Helper()
+	server := httptest.NewServer(registry.New())
+	t.Cleanup(server.Close)
+	address := strings.TrimPrefix(server.URL, "http://")
+	repo, err := orasremote.NewRepository(address + "/team/app")
+	require.NoError(t, err)
+	repo.PlainHTTP = true
+
+	layer := []byte("proxy-multiarch-layer")
+	layerDesc := content.NewDescriptorFromBytes("application/vnd.example.layer.v1", layer)
+	configPayload := []byte(`{"architecture":"arm64","os":"linux"}`)
+	configDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageConfig, configPayload)
+	childPayload, err := json.Marshal(ocispec.Manifest{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: ocispec.MediaTypeImageManifest,
+		Config:    configDesc,
+		Layers:    []ocispec.Descriptor{layerDesc},
+	})
+	require.NoError(t, err)
+	childDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageManifest, childPayload)
+	indexPayload, err := json.Marshal(ocispec.Index{
+		Versioned: specs.Versioned{SchemaVersion: 2},
+		MediaType: ocispec.MediaTypeImageIndex,
+		Manifests: []ocispec.Descriptor{childDesc},
+	})
+	require.NoError(t, err)
+	indexDesc := content.NewDescriptorFromBytes(ocispec.MediaTypeImageIndex, indexPayload)
+
+	require.NoError(t, repo.Push(context.Background(), layerDesc, bytes.NewReader(layer)))
+	require.NoError(t, repo.Push(context.Background(), configDesc, bytes.NewReader(configPayload)))
+	require.NoError(t, repo.Push(context.Background(), childDesc, bytes.NewReader(childPayload)))
+	require.NoError(t, repo.PushReference(context.Background(), indexDesc, bytes.NewReader(indexPayload), "latest"))
+
+	remote, err := store.NewRegistryStore(store.RegistryOptions{Endpoint: address, PlainHTTP: true})
+	require.NoError(t, err)
+	local, err := store.NewOCIStore(t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, local.Replicate(context.Background(), remote, []store.Artifact{{Name: "team/app", Tag: "latest"}}))
+	return proxy.New(newPull(t, proxy.ModeReplica, local, nil)).Handler(), childDesc, childPayload, layerDesc, layer
+}
+
 var _ store.Store = (*fakeStore)(nil)
