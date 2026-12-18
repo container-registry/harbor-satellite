@@ -205,6 +205,7 @@ func TestSpiffeZtrProcess_Execute_AuditOnFailure(t *testing.T) {
 		name       string
 		statusCode int
 		respBody   string
+		override   string
 		connectErr error
 		wantReason string
 		wantErrSub string
@@ -228,6 +229,14 @@ func TestSpiffeZtrProcess_Execute_AuditOnFailure(t *testing.T) {
 			wantReason: string(logger.ReasonInvalidStateAuthConfig),
 			wantErrSub: "invalid state auth config received",
 		},
+		{
+			name:       "registry override failure",
+			statusCode: http.StatusOK,
+			respBody:   `{"auth":{"url":"http://host.docker.internal:8080","username":"robot$sat1","password":"secret"},"state":"http://host.docker.internal:8080/state:latest"}`,
+			override:   "://invalid-override",
+			wantReason: string(logger.ReasonRegistrationFailed),
+			wantErrSub: "missing protocol scheme",
+		},
 	}
 
 	for _, tc := range tests {
@@ -242,9 +251,9 @@ func TestSpiffeZtrProcess_Execute_AuditOnFailure(t *testing.T) {
 				_, err := w.Write([]byte(tc.respBody))
 				require.NoError(t, err)
 			}))
-			defer srv.Close()
+			t.Cleanup(srv.Close)
 
-			cm, _ := newSpiffeTestCM(t, srv.URL, "")
+			cm, _ := newSpiffeTestCM(t, srv.URL, tc.override)
 			ctx, auditPath := newTestAuditCtx(t)
 			proc := newTestSpiffeProcess(cm, &fakeSpiffeClient{
 				connectErr: tc.connectErr,

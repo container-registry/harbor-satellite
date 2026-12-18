@@ -107,6 +107,7 @@ func (s *SpiffeZtrProcess) Execute(ctx context.Context) error {
 		stateConfig, err = config.ApplyHarborRegistryOverride(stateConfig, override)
 		if err != nil {
 			log.Error().Err(err).Msg("Failed to apply harbor registry URL override")
+			logSpiffeRegisterFailure(audit, logger.ReasonRegistrationFailed, gcURL, err)
 			return err
 		}
 		log.Info().Str("override", override).Msg("Applied harbor registry URL override")
