@@ -86,17 +86,30 @@ func (d *DirectDeliverer) Deliver(ctx context.Context, entities []Entity) error 
 			continue
 		}
 
-		srcRef := fmt.Sprintf("%s/%s/%s:%s", d.srcRegistry, entity.Repository, entity.Name, entity.Tag)
-		ref, err := name.ParseReference(srcRef, nameOpts...)
+		tagRef := fmt.Sprintf("%s/%s/%s:%s", d.srcRegistry, entity.Repository, entity.Name, entity.Tag)
+		ref, err := name.ParseReference(tagRef, nameOpts...)
 		if err != nil {
-			log.Warn().Err(err).Str("ref", srcRef).Msg("Direct delivery: failed to parse reference, skipping")
+			log.Warn().Err(err).Str("ref", tagRef).Msg("Direct delivery: failed to parse reference, skipping")
 			continue
+		}
+		pullRef := ref
+		if entity.Digest != "" {
+			digest := entity.Digest
+			if _, value, found := strings.Cut(digest, "@"); found {
+				digest = value
+			}
+			srcRef := fmt.Sprintf("%s/%s/%s@%s", d.srcRegistry, entity.Repository, entity.Name, digest)
+			pullRef, err = name.ParseReference(srcRef, nameOpts...)
+			if err != nil {
+				log.Warn().Err(err).Str("ref", srcRef).Msg("Direct delivery: failed to parse reference, skipping")
+				continue
+			}
 		}
 
 		opts := []remote.Option{remote.WithAuth(auth), remote.WithContext(ctx)}
-		img, err := remote.Image(ref, opts...)
+		img, err := remote.Image(pullRef, opts...)
 		if err != nil {
-			log.Warn().Err(err).Str("ref", srcRef).Msg("Direct delivery: failed to pull image, skipping")
+			log.Warn().Err(err).Str("ref", pullRef.Name()).Msg("Direct delivery: failed to pull image, skipping")
 			continue
 		}
 
@@ -107,7 +120,7 @@ func (d *DirectDeliverer) Deliver(ctx context.Context, entities []Entity) error 
 		}
 
 		updates[filename] = entity.Digest
-		log.Info().Str("file", filename).Str("ref", srcRef).Msg("Direct delivery: tarball written")
+		log.Info().Str("file", filename).Str("ref", pullRef.Name()).Msg("Direct delivery: tarball written")
 	}
 
 	if len(updates) == 0 {
