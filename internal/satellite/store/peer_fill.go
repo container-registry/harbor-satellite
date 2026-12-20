@@ -152,8 +152,7 @@ func HarborTimeoutFrom(ctx context.Context) time.Duration {
 }
 
 type peerCopyResult struct {
-	peer Store
-	err  error
+	err error
 }
 
 func (s *PeerFillingStore) replicateFromPeers(ctx context.Context, artifacts []Artifact) (bool, error) {
@@ -163,18 +162,16 @@ func (s *PeerFillingStore) replicateFromPeers(ctx context.Context, artifacts []A
 	}
 
 	// Cancel siblings only after a full Replicate succeeds. A peer miss is
-	// expected and must leave the other copies running.
+	// expected and must leave the other copies running. replicateFromPeer
+	// writes the success log once it knows the attempt, duration, and bytes.
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	results := make(chan peerCopyResult, len(sources))
 	var wg sync.WaitGroup
 	var winOnce sync.Once
-	onWin := func(peer Store) {
-		winOnce.Do(func() {
-			cancel()
-			logger.FromContext(ctx).Info().Str("peer", storeLabel(peer)).Msg("artifact replicated from peer")
-		})
+	onWin := func() {
+		winOnce.Do(cancel)
 	}
 	// A registry tags inside Replicate. Canceling after the winner returns
 	// cannot undo that PUT, so only one registry peer copy runs at a time.
@@ -185,19 +182,18 @@ func (s *PeerFillingStore) replicateFromPeers(ctx context.Context, artifacts []A
 			defer wg.Done()
 			select {
 			case <-raceCtx.Done():
-				results <- peerCopyResult{peer: peer, err: raceCtx.Err()}
+				results <- peerCopyResult{err: raceCtx.Err()}
 				return
 			case slots <- struct{}{}:
 			}
 			defer func() { <-slots }()
 			// select can take the slot even when the race is already won.
 			if err := raceCtx.Err(); err != nil {
-				results <- peerCopyResult{peer: peer, err: err}
+				results <- peerCopyResult{err: err}
 				return
 			}
 			results <- peerCopyResult{
-				peer: peer,
-				err:  replicateFromPeer(raceCtx, s.local, peer, artifacts, s.opts, func() { onWin(peer) }),
+				err: replicateFromPeer(raceCtx, s.local, peer, artifacts, s.opts, onWin),
 			}
 		}(peer)
 	}
@@ -216,7 +212,6 @@ func (s *PeerFillingStore) replicateFromPeers(ctx context.Context, artifacts []A
 		if won && errors.Is(result.err, context.Canceled) {
 			continue
 		}
-		logger.FromContext(ctx).Warn().Err(result.err).Str("peer", storeLabel(result.peer)).Msg("peer copy failed")
 		failures = append(failures, result.err)
 	}
 	if won {
@@ -365,25 +360,74 @@ func peerRaceOnWin(ctx context.Context) func() {
 
 func replicateFromPeer(ctx context.Context, local, peer Store, artifacts []Artifact, opts PeerFillOptions, onWin func()) error {
 	attempts := 1 + opts.Retries
+	reference := peerArtifactReference(artifacts)
+	peerName := storeLabel(peer)
 	var last error
 	for attempt := 1; attempt <= attempts; attempt++ {
-		attemptCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if attempt > 1 {
+			logPeerRetry(ctx, reference, peerName, attempt)
+		}
+		attemptCtx, cancel := context.WithTimeout(withCopiedBytes(ctx), opts.Timeout)
 		if onWin != nil {
 			attemptCtx = WithPeerRaceOnWin(attemptCtx, onWin)
 		}
+		started := time.Now()
 		last = local.Replicate(attemptCtx, peer, artifacts)
+		elapsed := time.Since(started)
+		copied := copiedByteCount(attemptCtx)
 		cancel()
 		if last == nil {
 			if onWin != nil {
 				onWin()
 			}
+			logPeerCopied(ctx, reference, peerName, attempt, elapsed, copied)
 			return nil
 		}
-		if err := ctx.Err(); err != nil {
-			return err
+		// A sibling already published this artifact, or the caller stopped
+		// the tick. That cancellation is not a failed attempt.
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
+		logPeerFailure(ctx, reference, peerName, attempt, last)
 	}
 	return last
+}
+
+func peerArtifactReference(artifacts []Artifact) string {
+	if len(artifacts) == 0 {
+		return ""
+	}
+	return artifacts[0].Reference()
+}
+
+func logPeerCopied(ctx context.Context, reference, peer string, attempt int, elapsed time.Duration, copied int64) {
+	logger.FromContext(ctx).Info().
+		Str("reference", reference).
+		Str("peer", peer).
+		Int("attempt", attempt).
+		Dur("duration", elapsed).
+		Int64("bytes", copied).
+		Msg("artifact replicated from peer")
+}
+
+func logPeerFailure(ctx context.Context, reference, peer string, attempt int, err error) {
+	logger.FromContext(ctx).Warn().
+		Err(err).
+		Str("reference", reference).
+		Str("peer", peer).
+		Int("attempt", attempt).
+		Msg("peer copy failed")
+}
+
+func logPeerRetry(ctx context.Context, reference, peer string, attempt int) {
+	logger.FromContext(ctx).Info().
+		Str("reference", reference).
+		Str("peer", peer).
+		Int("attempt", attempt).
+		Msg("retrying peer copy")
 }
 
 type labeledStore struct {

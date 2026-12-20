@@ -310,6 +310,26 @@ func TestEligiblePeersLeavesInputUnchanged(t *testing.T) {
 	require.Equal(t, []string{"from-gc"}, gcGroups)
 }
 
+func TestExcludedByGroup(t *testing.T) {
+	overlapping := config.PeerDescriptor{ID: "satellite-a", URL: "https://a.example:5000", Groups: []string{"edge"}}
+	other := config.PeerDescriptor{ID: "satellite-b", URL: "https://b.example:5000", Groups: []string{"other"}}
+	cfg := config.PeerDistributionConfig{
+		Enabled:      true,
+		LocalGroups:  []string{"edge"},
+		StaticPeers:  []config.PeerDescriptor{overlapping, other},
+		ReachoutSats: "group",
+	}
+
+	require.Equal(t, []config.PeerDescriptor{other}, ExcludedByGroup(cfg))
+
+	cfg.ReachoutSats = "global"
+	require.Nil(t, ExcludedByGroup(cfg))
+
+	cfg.ReachoutSats = "group"
+	cfg.Enabled = false
+	require.Nil(t, ExcludedByGroup(cfg))
+}
+
 func TestCanonicalPeerURL(t *testing.T) {
 	left, ok := canonicalPeerURL("https://User:pass@Satellite-A.example/")
 	require.True(t, ok)
