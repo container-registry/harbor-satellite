@@ -289,7 +289,10 @@ func TestBootstrapLiveFetchReplicatesUnappliedArtifacts(t *testing.T) {
 	}
 
 	log := zerolog.Nop()
-	result := process.processGroupState(context.Background(), 0, "source-user", "source-password", true, local, &degradedStubStore{}, &log)
+	ctx := context.Background()
+	plan := process.planGroupChanges(ctx, 0, "source-user", "source-password", true, local, &degradedStubStore{}, &log)
+	wanted := process.wantedEntityKeys([]groupPlan{plan})
+	result := process.applyGroupPlan(ctx, plan, wanted, local, &degradedStubStore{}, &log)
 	require.Nil(t, result.Error)
 	require.Equal(t, []store.Artifact{entity}, local.lastReplicated)
 	require.Empty(t, process.stateMap[0].desired)
