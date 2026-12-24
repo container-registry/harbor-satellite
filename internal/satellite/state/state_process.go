@@ -18,9 +18,13 @@ import (
 )
 
 type FetchAndReplicateStateProcess struct {
-	name                string
-	isRunning           bool
-	stateMap            []StateMap
+	name      string
+	isRunning bool
+	stateMap  []StateMap
+	// pendingCleanup lists entities left behind by a removed group that
+	// could not be deleted yet, either because another group still listed
+	// them or because the delete itself failed. Guarded by mu, like stateMap.
+	pendingCleanup      []Entity
 	currentConfigDigest string
 	cm                  *config.ConfigManager
 	mu                  sync.Mutex
@@ -103,6 +107,7 @@ func (f *FetchAndReplicateStateProcess) applyPersistedState(persisted *Persisted
 			Entities: g.Entities,
 		})
 	}
+	f.pendingCleanup = append([]Entity(nil), persisted.PendingCleanup...)
 }
 
 // applyBootstrapState keeps the wish list out of the applied entity list and
@@ -184,25 +189,71 @@ func (f *FetchAndReplicateStateProcess) Execute(ctx context.Context) error {
 		}
 	}
 
-	changed := f.updateStateMap(satelliteState.States)
+	changed, removedGroupEntities := f.updateStateMap(satelliteState.States)
 
 	// Persist state if groups were added, removed, or swapped
 	if f.stateFilePath != "" && changed {
-		if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest); err != nil {
+		if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest, f.pendingCleanup); err != nil {
 			log.Warn().Err(err).Msg("Failed to persist state after group changes")
 		}
 	}
 
-	// Create channels for results
+	// Phase 1: fetch and diff every group's state against its own last-known
+	// entities. This only decides what each group would delete or replicate;
+	// nothing is deleted yet, because that depends on every other group too.
+	planResults := make(chan groupPlan, len(f.stateMap))
+	for i := range f.stateMap {
+		go func(index int) {
+			planResults <- f.planGroupChanges(ctx, index, srcUsername, srcPassword, useUnsecure, replicator, sourceStore, &log)
+		}(i)
+	}
+	plans := make([]groupPlan, len(f.stateMap))
+	for range f.stateMap {
+		plan := <-planResults
+		plans[plan.Index] = plan
+	}
+
+	// Barrier: every group's plan is in, so wantedEntityKeys reflects one
+	// consistent snapshot of what every group currently lists.
+	wanted := f.wantedEntityKeys(plans)
+
+	// Entities a removed group left behind, plus any carried over from a
+	// cycle where deleting them failed. Tracked in pendingCleanup, not just
+	// derived from stateMap, so a crash or restart before the delete
+	// succeeds still retries it: the group that listed them is already gone
+	// from stateMap by the time this runs.
+	orphaned := safeToDelete(append(append([]Entity(nil), f.pendingCleanup...), removedGroupEntities...), wanted)
+	if len(orphaned) > 0 {
+		if err := replicator.Delete(ctx, orphaned); err != nil {
+			log.Warn().Err(err).Msg("Failed to delete entities left behind by a removed group; will retry next cycle")
+			f.mu.Lock()
+			f.pendingCleanup = orphaned
+			f.mu.Unlock()
+		} else {
+			if f.directDeliverer != nil {
+				if err := f.directDeliverer.Delete(ctx, orphaned); err != nil {
+					log.Warn().Err(err).Msg("Direct delivery: failed to remove entities left behind by a removed group")
+				}
+			}
+			f.mu.Lock()
+			f.pendingCleanup = nil
+			f.mu.Unlock()
+		}
+	} else {
+		f.mu.Lock()
+		f.pendingCleanup = nil
+		f.mu.Unlock()
+	}
+
+	// Phase 2: apply each group's plan now that it is known which of its
+	// delete candidates, if any, are still listed by another group.
 	stateFetcherResults := make(chan StateFetcherResult, len(f.stateMap))
 	configFetcherResult := make(chan ConfigFetcherResult, 1)
 
-	// Launch state fetcher goroutines
 	for i := range f.stateMap {
-		go func(index int) {
-			result := f.processGroupState(ctx, index, srcUsername, srcPassword, useUnsecure, replicator, sourceStore, &log)
-			stateFetcherResults <- result
-		}(i)
+		go func(plan groupPlan) {
+			stateFetcherResults <- f.applyGroupPlan(ctx, plan, wanted, replicator, sourceStore, &log)
+		}(plans[i])
 	}
 
 	// Launch config fetcher goroutine
@@ -214,7 +265,13 @@ func (f *FetchAndReplicateStateProcess) Execute(ctx context.Context) error {
 	return f.collectResults(ctx, stateFetcherResults, configFetcherResult, len(f.stateMap), &log)
 }
 
-func (f *FetchAndReplicateStateProcess) updateStateMap(states []string) bool {
+// updateStateMap reconciles the satellite's group list against the incoming
+// list of states. It reports whether anything changed, and the entities that
+// belonged only to groups being dropped (desired takes over when a group was
+// never fetched). The caller still needs to check those entities against
+// every remaining group before deleting them: a dropped group's images may
+// still be listed by a group that stays.
+func (f *FetchAndReplicateStateProcess) updateStateMap(states []string) (bool, []Entity) {
 	// Create map for O(1) lookup of incoming states
 	statesMap := make(map[string]struct{}, len(states))
 	for _, s := range states {
@@ -236,12 +293,18 @@ func (f *FetchAndReplicateStateProcess) updateStateMap(states []string) bool {
 
 	// Remove states that are no longer needed
 	var updatedStateMap []StateMap
+	var removedEntities []Entity
 	removed := 0
 	for _, stateMap := range f.stateMap {
 		if _, needed := statesMap[stateMap.url]; needed {
 			updatedStateMap = append(updatedStateMap, stateMap)
 		} else {
 			removed++
+			entities := stateMap.Entities
+			if len(entities) == 0 {
+				entities = stateMap.desired
+			}
+			removedEntities = append(removedEntities, entities...)
 		}
 	}
 
@@ -249,7 +312,16 @@ func (f *FetchAndReplicateStateProcess) updateStateMap(states []string) bool {
 	updatedStateMap = append(updatedStateMap, NewStateMap(newStates)...)
 	f.stateMap = updatedStateMap
 
-	return len(newStates) > 0 || removed > 0
+	return len(newStates) > 0 || removed > 0, removedEntities
+}
+
+// changeKey identifies an entity for diffing and for the cross-group
+// "is anyone still listing this" check, independent of its digest. Repository
+// is part of the identity: two different repositories can share a Name and
+// Tag, and conflating them would let one group's entity protect an unrelated
+// entity another group actually dropped, or vice versa.
+func changeKey(e Entity) string {
+	return e.Repository + "|" + e.Name + "|" + e.Tag
 }
 
 func (f *FetchAndReplicateStateProcess) GetChanges(newState StateReader, log *zerolog.Logger, oldEntites []Entity) ([]Entity, []Entity, StateReader) {
@@ -267,13 +339,13 @@ func (f *FetchAndReplicateStateProcess) GetChanges(newState StateReader, log *ze
 
 	oldEntityMap := make(map[string]Entity)
 	for _, oldEntity := range oldEntites {
-		key := oldEntity.Name + "|" + oldEntity.Tag
+		key := changeKey(oldEntity)
 		oldEntityMap[key] = oldEntity
 		log.Debug().Str("entity", key).Str("digest", oldEntity.Digest).Msg("Added old entity to lookup map")
 	}
 
 	for _, newEntity := range newEntites {
-		key := newEntity.Name + "|" + newEntity.Tag
+		key := changeKey(newEntity)
 		oldEntity, exists := oldEntityMap[key]
 
 		switch {
@@ -294,7 +366,7 @@ func (f *FetchAndReplicateStateProcess) GetChanges(newState StateReader, log *ze
 	}
 
 	for _, oldEntity := range oldEntityMap {
-		key := oldEntity.Name + "|" + oldEntity.Tag
+		key := changeKey(oldEntity)
 		log.Debug().Str("entity", key).Msg("Old entity no longer present, scheduling for deletion")
 		entityToDelete = append(entityToDelete, oldEntity)
 	}
@@ -646,7 +718,7 @@ func (f *FetchAndReplicateStateProcess) reconcileRemoteConfig(
 		f.mu.Lock()
 		f.currentConfigDigest = configDigest
 		if f.stateFilePath != "" {
-			if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest); err != nil {
+			if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest, f.pendingCleanup); err != nil {
 				configFetcherLog.Warn().Err(err).Msg("Failed to persist state to disk")
 			}
 		}
@@ -657,7 +729,31 @@ func (f *FetchAndReplicateStateProcess) reconcileRemoteConfig(
 	return result
 }
 
-func (f *FetchAndReplicateStateProcess) processGroupState(
+// groupPlan is a group's diff against its own last-known entities, computed
+// before any group's delete is allowed to run. Done is set once a group's
+// processing is already finished (error, or a fallback that only replicates
+// and never deletes); otherwise Pending carries the diff for applyGroupPlan
+// to act on once every group's plan is in.
+type groupPlan struct {
+	Index   int
+	URL     string
+	Done    *StateFetcherResult
+	Pending *pendingGroupChanges
+}
+
+type pendingGroupChanges struct {
+	NewState        StateReader
+	DeleteCandidate []Entity
+	ReplicateEntity []Entity
+}
+
+// planGroupChanges fetches one group's state and computes its diff against
+// that group's own last-known entities. It does not delete or replicate yet:
+// a group's diff only knows what that group stopped listing, not whether
+// another group still lists the same entity in the shared store, so the
+// actual delete waits for applyGroupPlan and the cross-group check in
+// wantedEntityKeys.
+func (f *FetchAndReplicateStateProcess) planGroupChanges(
 	ctx context.Context,
 	index int,
 	srcUsername, srcPassword string,
@@ -665,19 +761,17 @@ func (f *FetchAndReplicateStateProcess) processGroupState(
 	replicator store.Store,
 	sourceStore store.Store,
 	log *zerolog.Logger,
-) StateFetcherResult {
+) groupPlan {
+	url := f.stateMap[index].url
 	stateFetcherLog := log.With().
 		Str("sub-process", "state-fetcher").
-		Str("group", f.stateMap[index].url).
+		Str("group", url).
 		Int("goroutine-id", index).
 		Logger()
 
-	result := StateFetcherResult{
-		Index: index,
-		URL:   f.stateMap[index].url,
-	}
+	plan := groupPlan{Index: index, URL: url}
 
-	groupURL := f.stateMap[index].url
+	groupURL := url
 	if override := f.cm.GetHarborRegistryURL(); override != "" {
 		if replaced, err := config.ReplaceURLHost(groupURL, override); err == nil {
 			groupURL = replaced
@@ -689,71 +783,174 @@ func (f *FetchAndReplicateStateProcess) processGroupState(
 	fetchCtx, cancel := f.listFetchContext(ctx)
 	defer cancel()
 
-	var newStateFetched *StateReader
-	var err error
-	if f.fetchGroupState != nil {
-		newStateFetched, err = f.fetchGroupState(fetchCtx, groupURL, srcUsername, srcPassword, useUnsecure, &stateFetcherLog)
-	} else {
-		var groupStateFetcher StateFetcher
-		groupStateFetcher, err = getStateFetcherForInput(groupURL, srcUsername, srcPassword, useUnsecure, &stateFetcherLog)
-		if err != nil {
-			stateFetcherLog.Error().Err(err).Msg("Error processing input")
-			if fallback := f.replicatePersistedGroup(ctx, index, replicator, sourceStore, &stateFetcherLog); fallback != nil {
-				return *fallback
-			}
-			result.Error = fmt.Errorf("failed to create state fetcher for %s: %w", f.stateMap[index].url, err)
-			return result
-		}
-
-		newStateFetched, err = f.FetchAndProcessState(fetchCtx, groupStateFetcher, &stateFetcherLog)
-	}
+	newStateFetched, err := f.fetchGroupStateForPlan(fetchCtx, groupURL, srcUsername, srcPassword, useUnsecure, &stateFetcherLog)
 	if err != nil {
-		stateFetcherLog.Error().Err(err).Msg("Error fetching state")
-		if fallback := f.replicatePersistedGroup(ctx, index, replicator, sourceStore, &stateFetcherLog); fallback != nil {
-			return *fallback
-		}
-		result.Error = fmt.Errorf("failed to fetch state for %s: %w", f.stateMap[index].url, err)
-		return result
+		return f.planFetchFailure(ctx, index, replicator, sourceStore, &stateFetcherLog, plan, err)
 	}
-	stateFetcherLog.Info().Msgf("State fetched successfully for %s", f.stateMap[index].url)
+	stateFetcherLog.Info().Msgf("State fetched successfully for %s", url)
 
 	deleteEntity, replicateEntity, newState := f.GetChanges(*newStateFetched, &stateFetcherLog, f.stateMap[index].Entities)
 	f.LogChanges(deleteEntity, replicateEntity, &stateFetcherLog)
 
+	plan.Pending = &pendingGroupChanges{
+		NewState:        newState,
+		DeleteCandidate: deleteEntity,
+		ReplicateEntity: replicateEntity,
+	}
+	return plan
+}
+
+// fetchGroupStateForPlan fetches a group's state: through the injected
+// fetchGroupState hook when set (used by tests), otherwise through a real
+// StateFetcher built for groupURL.
+func (f *FetchAndReplicateStateProcess) fetchGroupStateForPlan(
+	ctx context.Context,
+	groupURL, srcUsername, srcPassword string,
+	useUnsecure bool,
+	log *zerolog.Logger,
+) (*StateReader, error) {
+	if f.fetchGroupState != nil {
+		return f.fetchGroupState(ctx, groupURL, srcUsername, srcPassword, useUnsecure, log)
+	}
+	groupStateFetcher, err := getStateFetcherForInput(groupURL, srcUsername, srcPassword, useUnsecure, log)
+	if err != nil {
+		return nil, err
+	}
+	return f.FetchAndProcessState(ctx, groupStateFetcher, log)
+}
+
+// planFetchFailure builds a group's terminal plan when fetching its state
+// fails: fall back to replicating the last persisted state if there is
+// anything left to replicate from it, otherwise record the fetch error.
+func (f *FetchAndReplicateStateProcess) planFetchFailure(
+	ctx context.Context,
+	index int,
+	replicator, sourceStore store.Store,
+	log *zerolog.Logger,
+	plan groupPlan,
+	err error,
+) groupPlan {
+	log.Error().Err(err).Msg("Error fetching state")
+	if fallback := f.replicatePersistedGroup(ctx, index, replicator, sourceStore, log); fallback != nil {
+		plan.Done = fallback
+		return plan
+	}
+	plan.Done = &StateFetcherResult{
+		Index: plan.Index,
+		URL:   plan.URL,
+		Error: fmt.Errorf("failed to fetch state for %s: %w", plan.URL, err),
+	}
+	return plan
+}
+
+// wantedEntityKeys collects every entity any group still lists: the freshly
+// fetched entities for a group with a pending plan, and the last-known
+// entities for a group whose plan already finished (fallback or error, so it
+// did not refetch this cycle). Computed once every plan is in, so it reflects
+// one consistent snapshot instead of other groups' state mid-update.
+func (f *FetchAndReplicateStateProcess) wantedEntityKeys(plans []groupPlan) map[string]struct{} {
+	wanted := make(map[string]struct{})
+	for _, plan := range plans {
+		var entities []Entity
+		if plan.Pending != nil {
+			entities = FetchEntitiesFromState(plan.Pending.NewState)
+		} else {
+			entities = f.groupEntities(plan.Index)
+		}
+		for _, entity := range entities {
+			wanted[changeKey(entity)] = struct{}{}
+		}
+	}
+	return wanted
+}
+
+// safeToDelete keeps only the entities no group in wanted still lists.
+func safeToDelete(candidates []Entity, wanted map[string]struct{}) []Entity {
+	var safe []Entity
+	for _, entity := range candidates {
+		if _, stillWanted := wanted[changeKey(entity)]; !stillWanted {
+			safe = append(safe, entity)
+		}
+	}
+	return safe
+}
+
+// applyGroupPlan runs the delete and replicate for one group's plan. A
+// group's delete candidates are filtered against wanted first, so an entity
+// another group still lists is never removed from the store they share.
+func (f *FetchAndReplicateStateProcess) applyGroupPlan(
+	ctx context.Context,
+	plan groupPlan,
+	wanted map[string]struct{},
+	replicator store.Store,
+	sourceStore store.Store,
+	log *zerolog.Logger,
+) StateFetcherResult {
+	if plan.Done != nil {
+		return *plan.Done
+	}
+
+	stateFetcherLog := log.With().
+		Str("sub-process", "state-fetcher").
+		Str("group", plan.URL).
+		Int("goroutine-id", plan.Index).
+		Logger()
+
+	result := StateFetcherResult{Index: plan.Index, URL: plan.URL}
+	pending := plan.Pending
+	deleteEntity := safeToDelete(pending.DeleteCandidate, wanted)
+	if len(deleteEntity) != len(pending.DeleteCandidate) {
+		stateFetcherLog.Info().
+			Int("requested", len(pending.DeleteCandidate)).
+			Int("kept_for_other_groups", len(pending.DeleteCandidate)-len(deleteEntity)).
+			Msg("Skipped deleting entities another group still lists")
+	}
+
 	if err := replicator.Delete(ctx, deleteEntity); err != nil {
 		stateFetcherLog.Error().Err(err).Msg("Error deleting entities")
-		result.Error = fmt.Errorf("failed to delete entities for %s: %w", f.stateMap[index].url, err)
+		result.Error = fmt.Errorf("failed to delete entities for %s: %w", plan.URL, err)
 		return result
 	}
 
-	if err := replicator.Replicate(ctx, sourceStore, replicateEntity); err != nil {
+	if err := replicator.Replicate(ctx, sourceStore, pending.ReplicateEntity); err != nil {
 		stateFetcherLog.Error().Err(err).Msg("Error replicating state")
-		result.Error = fmt.Errorf("failed to replicate entities for %s: %w", f.stateMap[index].url, err)
+		result.Error = fmt.Errorf("failed to replicate entities for %s: %w", plan.URL, err)
 		return result
 	}
 
-	// Direct delivery: write tarballs to k3s/RKE2 image dir after store replication.
-	if f.directDeliverer != nil {
-		if err := f.directDeliverer.Delete(ctx, deleteEntity); err != nil {
-			stateFetcherLog.Warn().Err(err).Msg("Direct delivery: failed to remove old tarballs")
-		}
-		if err := f.directDeliverer.Deliver(ctx, replicateEntity); err != nil {
-			stateFetcherLog.Warn().Err(err).Msg("Direct delivery: failed to write tarballs")
-		}
-	}
+	f.applyDirectDelivery(ctx, deleteEntity, pending.ReplicateEntity, &stateFetcherLog)
+	f.commitGroupState(plan.Index, pending.NewState, &stateFetcherLog)
 
+	return result
+}
+
+// applyDirectDelivery writes direct-delivery tarballs to the k3s/RKE2 image
+// dir after store replication, when direct delivery is configured.
+func (f *FetchAndReplicateStateProcess) applyDirectDelivery(ctx context.Context, deleteEntity, replicateEntity []Entity, log *zerolog.Logger) {
+	if f.directDeliverer == nil {
+		return
+	}
+	if err := f.directDeliverer.Delete(ctx, deleteEntity); err != nil {
+		log.Warn().Err(err).Msg("Direct delivery: failed to remove old tarballs")
+	}
+	if err := f.directDeliverer.Deliver(ctx, replicateEntity); err != nil {
+		log.Warn().Err(err).Msg("Direct delivery: failed to write tarballs")
+	}
+}
+
+// commitGroupState records a group's new state in memory and, if a state
+// file is configured, persists it to disk.
+func (f *FetchAndReplicateStateProcess) commitGroupState(index int, newState StateReader, log *zerolog.Logger) {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.stateMap[index].State = newState
 	f.stateMap[index].Entities = FetchEntitiesFromState(newState)
 	f.stateMap[index].desired = nil
 	if f.stateFilePath != "" {
-		if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest); err != nil {
-			stateFetcherLog.Warn().Err(err).Msg("Failed to persist state to disk")
+		if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest, f.pendingCleanup); err != nil {
+			log.Warn().Err(err).Msg("Failed to persist state to disk")
 		}
 	}
-	f.mu.Unlock()
-
-	return result
 }
 
 func (f *FetchAndReplicateStateProcess) fetchSatelliteRootStateTimed(
@@ -958,7 +1155,7 @@ func (f *FetchAndReplicateStateProcess) PersistState() error {
 	if f.stateFilePath == "" {
 		return nil
 	}
-	return SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest)
+	return SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest, f.pendingCleanup)
 }
 
 func (f *FetchAndReplicateStateProcess) RemoveNullTagArtifacts(state StateReader) StateReader {

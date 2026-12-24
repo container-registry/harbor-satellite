@@ -26,8 +26,9 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 		},
 	}
 	configDigest := "sha256:config123"
+	pendingCleanup := []Entity{{Name: "old", Repository: "library", Tag: "v0", Digest: "sha256:old123"}}
 
-	if err := SaveState(path, stateMap, configDigest); err != nil {
+	if err := SaveState(path, stateMap, configDigest, pendingCleanup); err != nil {
 		t.Fatalf("SaveState failed: %v", err)
 	}
 
@@ -62,6 +63,16 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 			}
 		}
 	}
+
+	if len(loaded.PendingCleanup) != len(pendingCleanup) {
+		t.Fatalf("PendingCleanup count = %d, want %d", len(loaded.PendingCleanup), len(pendingCleanup))
+	}
+	for i, e := range loaded.PendingCleanup {
+		want := pendingCleanup[i]
+		if e.Name != want.Name || e.Repository != want.Repository || e.Tag != want.Tag || e.Digest != want.Digest {
+			t.Errorf("PendingCleanup[%d] = %+v, want %+v", i, e, want)
+		}
+	}
 }
 
 func TestLoadNonexistentFile(t *testing.T) {
@@ -80,7 +91,7 @@ func TestSaveEmptyState(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "state.json")
 
-	if err := SaveState(path, nil, ""); err != nil {
+	if err := SaveState(path, nil, "", nil); err != nil {
 		t.Fatalf("SaveState failed for empty state: %v", err)
 	}
 

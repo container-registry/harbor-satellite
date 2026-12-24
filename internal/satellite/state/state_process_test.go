@@ -511,8 +511,9 @@ func TestUpdateStateMap(t *testing.T) {
 			},
 		}
 		newStates := []string{"url2", "url3"}
-		changed := process.updateStateMap(newStates)
+		changed, removed := process.updateStateMap(newStates)
 		require.True(t, changed)
+		require.Empty(t, removed)
 		require.Len(t, process.stateMap, 2)
 		require.Equal(t, "url2", process.stateMap[0].url)
 		require.Equal(t, "url3", process.stateMap[1].url)
@@ -526,8 +527,23 @@ func TestUpdateStateMap(t *testing.T) {
 			},
 		}
 		newStates := []string{"url2", "url3"}
-		changed := process.updateStateMap(newStates)
+		changed, removed := process.updateStateMap(newStates)
 		require.False(t, changed)
+		require.Empty(t, removed)
 		require.Len(t, process.stateMap, 2)
+	})
+
+	t.Run("returns entities of a removed group", func(t *testing.T) {
+		process := &FetchAndReplicateStateProcess{
+			stateMap: []StateMap{
+				{url: "url1", Entities: []Entity{alpineEntity()}},
+				{url: "url2"},
+			},
+		}
+		changed, removed := process.updateStateMap([]string{"url2"})
+		require.True(t, changed)
+		require.Equal(t, []Entity{alpineEntity()}, removed)
+		require.Len(t, process.stateMap, 1)
+		require.Equal(t, "url2", process.stateMap[0].url)
 	})
 }
