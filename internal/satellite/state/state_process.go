@@ -770,7 +770,6 @@ func (f *FetchAndReplicateStateProcess) planGroupChanges(
 		Logger()
 
 	plan := groupPlan{Index: index, URL: url}
-	result := StateFetcherResult{Index: index, URL: url}
 
 	groupURL := url
 	if override := f.cm.GetHarborRegistryURL(); override != "" {
@@ -784,35 +783,9 @@ func (f *FetchAndReplicateStateProcess) planGroupChanges(
 	fetchCtx, cancel := f.listFetchContext(ctx)
 	defer cancel()
 
-	var newStateFetched *StateReader
-	var err error
-	if f.fetchGroupState != nil {
-		newStateFetched, err = f.fetchGroupState(fetchCtx, groupURL, srcUsername, srcPassword, useUnsecure, &stateFetcherLog)
-	} else {
-		var groupStateFetcher StateFetcher
-		groupStateFetcher, err = getStateFetcherForInput(groupURL, srcUsername, srcPassword, useUnsecure, &stateFetcherLog)
-		if err != nil {
-			stateFetcherLog.Error().Err(err).Msg("Error processing input")
-			if fallback := f.replicatePersistedGroup(ctx, index, replicator, sourceStore, &stateFetcherLog); fallback != nil {
-				plan.Done = fallback
-				return plan
-			}
-			result.Error = fmt.Errorf("failed to create state fetcher for %s: %w", url, err)
-			plan.Done = &result
-			return plan
-		}
-
-		newStateFetched, err = f.FetchAndProcessState(fetchCtx, groupStateFetcher, &stateFetcherLog)
-	}
+	newStateFetched, err := f.fetchGroupStateForPlan(fetchCtx, groupURL, srcUsername, srcPassword, useUnsecure, &stateFetcherLog)
 	if err != nil {
-		stateFetcherLog.Error().Err(err).Msg("Error fetching state")
-		if fallback := f.replicatePersistedGroup(ctx, index, replicator, sourceStore, &stateFetcherLog); fallback != nil {
-			plan.Done = fallback
-			return plan
-		}
-		result.Error = fmt.Errorf("failed to fetch state for %s: %w", url, err)
-		plan.Done = &result
-		return plan
+		return f.planFetchFailure(ctx, index, replicator, sourceStore, &stateFetcherLog, plan, err)
 	}
 	stateFetcherLog.Info().Msgf("State fetched successfully for %s", url)
 
@@ -823,6 +796,49 @@ func (f *FetchAndReplicateStateProcess) planGroupChanges(
 		NewState:        newState,
 		DeleteCandidate: deleteEntity,
 		ReplicateEntity: replicateEntity,
+	}
+	return plan
+}
+
+// fetchGroupStateForPlan fetches a group's state: through the injected
+// fetchGroupState hook when set (used by tests), otherwise through a real
+// StateFetcher built for groupURL.
+func (f *FetchAndReplicateStateProcess) fetchGroupStateForPlan(
+	ctx context.Context,
+	groupURL, srcUsername, srcPassword string,
+	useUnsecure bool,
+	log *zerolog.Logger,
+) (*StateReader, error) {
+	if f.fetchGroupState != nil {
+		return f.fetchGroupState(ctx, groupURL, srcUsername, srcPassword, useUnsecure, log)
+	}
+	groupStateFetcher, err := getStateFetcherForInput(groupURL, srcUsername, srcPassword, useUnsecure, log)
+	if err != nil {
+		return nil, err
+	}
+	return f.FetchAndProcessState(ctx, groupStateFetcher, log)
+}
+
+// planFetchFailure builds a group's terminal plan when fetching its state
+// fails: fall back to replicating the last persisted state if there is
+// anything left to replicate from it, otherwise record the fetch error.
+func (f *FetchAndReplicateStateProcess) planFetchFailure(
+	ctx context.Context,
+	index int,
+	replicator, sourceStore store.Store,
+	log *zerolog.Logger,
+	plan groupPlan,
+	err error,
+) groupPlan {
+	log.Error().Err(err).Msg("Error fetching state")
+	if fallback := f.replicatePersistedGroup(ctx, index, replicator, sourceStore, log); fallback != nil {
+		plan.Done = fallback
+		return plan
+	}
+	plan.Done = &StateFetcherResult{
+		Index: plan.Index,
+		URL:   plan.URL,
+		Error: fmt.Errorf("failed to fetch state for %s: %w", plan.URL, err),
 	}
 	return plan
 }
@@ -902,28 +918,39 @@ func (f *FetchAndReplicateStateProcess) applyGroupPlan(
 		return result
 	}
 
-	// Direct delivery: write tarballs to k3s/RKE2 image dir after store replication.
-	if f.directDeliverer != nil {
-		if err := f.directDeliverer.Delete(ctx, deleteEntity); err != nil {
-			stateFetcherLog.Warn().Err(err).Msg("Direct delivery: failed to remove old tarballs")
-		}
-		if err := f.directDeliverer.Deliver(ctx, pending.ReplicateEntity); err != nil {
-			stateFetcherLog.Warn().Err(err).Msg("Direct delivery: failed to write tarballs")
-		}
-	}
-
-	f.mu.Lock()
-	f.stateMap[plan.Index].State = pending.NewState
-	f.stateMap[plan.Index].Entities = FetchEntitiesFromState(pending.NewState)
-	f.stateMap[plan.Index].desired = nil
-	if f.stateFilePath != "" {
-		if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest, f.pendingCleanup); err != nil {
-			stateFetcherLog.Warn().Err(err).Msg("Failed to persist state to disk")
-		}
-	}
-	f.mu.Unlock()
+	f.applyDirectDelivery(ctx, deleteEntity, pending.ReplicateEntity, &stateFetcherLog)
+	f.commitGroupState(plan.Index, pending.NewState, &stateFetcherLog)
 
 	return result
+}
+
+// applyDirectDelivery writes direct-delivery tarballs to the k3s/RKE2 image
+// dir after store replication, when direct delivery is configured.
+func (f *FetchAndReplicateStateProcess) applyDirectDelivery(ctx context.Context, deleteEntity, replicateEntity []Entity, log *zerolog.Logger) {
+	if f.directDeliverer == nil {
+		return
+	}
+	if err := f.directDeliverer.Delete(ctx, deleteEntity); err != nil {
+		log.Warn().Err(err).Msg("Direct delivery: failed to remove old tarballs")
+	}
+	if err := f.directDeliverer.Deliver(ctx, replicateEntity); err != nil {
+		log.Warn().Err(err).Msg("Direct delivery: failed to write tarballs")
+	}
+}
+
+// commitGroupState records a group's new state in memory and, if a state
+// file is configured, persists it to disk.
+func (f *FetchAndReplicateStateProcess) commitGroupState(index int, newState StateReader, log *zerolog.Logger) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stateMap[index].State = newState
+	f.stateMap[index].Entities = FetchEntitiesFromState(newState)
+	f.stateMap[index].desired = nil
+	if f.stateFilePath != "" {
+		if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest, f.pendingCleanup); err != nil {
+			log.Warn().Err(err).Msg("Failed to persist state to disk")
+		}
+	}
 }
 
 func (f *FetchAndReplicateStateProcess) fetchSatelliteRootStateTimed(
