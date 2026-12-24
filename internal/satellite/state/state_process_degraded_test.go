@@ -55,7 +55,7 @@ func TestNewFetchAndReplicateStateProcessLoadsBootstrapWhenStateEmpty(t *testing
 	require.NoError(t, SaveState(bootstrap, []StateMap{{
 		url:      "http://source.example.com/group-state",
 		Entities: []Entity{alpineEntity()},
-	}}, "sha256:config-never-applied"))
+	}}, "sha256:config-never-applied", nil))
 
 	process := NewFetchAndReplicateStateProcess(degradedTestManager(t, true, "80ms"), stateFile, dir, bootstrap, nil)
 	require.True(t, process.hasDegradedList())
@@ -418,7 +418,7 @@ func writePersistedGroup(t *testing.T, path string, entity Entity) {
 	require.NoError(t, SaveState(path, []StateMap{{
 		url:      "http://source.example.com/group-state",
 		Entities: []Entity{entity},
-	}}, ""))
+	}}, "", nil))
 }
 
 func alpineEntity() Entity {

@@ -2,10 +2,14 @@ package state
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/container-registry/harbor-satellite/internal/satellite/store"
+	"github.com/container-registry/harbor-satellite/pkg/config"
 	"github.com/rs/zerolog"
 	"github.com/stretchr/testify/require"
 )
@@ -149,4 +153,126 @@ func TestGroupDeleteRemovesEntityNoGroupListsAnymore(t *testing.T) {
 	// suppress either one once nobody lists it anymore.
 	require.Equal(t, []store.Artifact{shared, shared}, replicator.allDeleted(),
 		"once no group lists the entity, each group that dropped it must still delete it")
+}
+
+// onceFailingStore fails its first Delete call, then behaves normally. It
+// stands in for a shared store that's briefly unreachable.
+type onceFailingStore struct {
+	multiGroupRecordingStore
+	failed bool
+}
+
+func (s *onceFailingStore) Delete(ctx context.Context, artifacts []store.Artifact) error {
+	_ = s.multiGroupRecordingStore.Delete(ctx, artifacts) //nolint:errcheck // degradedStubStore.Delete never errors; recording the attempt is the point
+	if !s.failed {
+		s.failed = true
+		return errors.New("store temporarily unreachable")
+	}
+	return nil
+}
+
+// TestRemovedGroupCleanupSurvivesRestartAfterFailedDelete guards the other
+// half of #677: a removed group's entities are orphaned in the shared store
+// once no remaining group lists them. If the cleanup Delete call fails, the
+// group is still gone from stateMap (and from the state file, which is
+// persisted right after the removal is detected) — so without a separate
+// pendingCleanup record, nothing would ever retry the delete, even across a
+// restart that reloads the persisted state.
+func TestRemovedGroupCleanupSurvivesRestartAfterFailedDelete(t *testing.T) {
+	// onlyA belongs only to group A, so it's genuinely orphaned once group A
+	// is removed. shared stays listed by group B throughout, as a control:
+	// it must never be touched by the removed-group cleanup.
+	onlyA := Entity{Name: "busybox", Repository: "library", Tag: "latest", Digest: "sha256:aaa"}
+	shared := alpineEntity()
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+	require.NoError(t, SaveState(stateFile, []StateMap{
+		{url: "http://source.example.com/group-a", Entities: []Entity{onlyA}},
+		{url: "http://source.example.com/group-b", Entities: []Entity{shared}},
+	}, "", nil))
+
+	cm := degradedTestManager(t, false, "")
+	log := zerolog.Nop()
+	failing := &onceFailingStore{}
+
+	process := NewFetchAndReplicateStateProcess(cm, stateFile, dir, "", &log)
+	process.SetStores(failing, &degradedStubStore{})
+	process.fetchRootState = func(context.Context, string, string, string, bool, *zerolog.Logger) (*SatelliteState, error) {
+		// Group A is gone from the satellite's list; group B is unchanged.
+		return &SatelliteState{States: []string{"http://source.example.com/group-b"}}, nil
+	}
+	process.fetchGroupState = func(_ context.Context, groupURL string, _, _ string, _ bool, _ *zerolog.Logger) (*StateReader, error) {
+		var sr StateReader = &State{Registry: groupURL, Artifacts: []Artifact{
+			{Repository: shared.Repository, Name: shared.Name, Tags: []string{shared.Tag}, Digest: shared.Digest},
+		}}
+		return &sr, nil
+	}
+
+	// First cycle: group A is detected as removed, and the cleanup delete
+	// of its orphaned entity fails. (The config fetcher also errors, since
+	// no config URL is set up for this test; that error is irrelevant here.)
+	_ = process.Execute(context.Background()) //nolint:errcheck // the config fetcher errors on an unset config URL; irrelevant to this test
+
+	require.Equal(t, []store.Artifact{onlyA}, failing.allDeleted(),
+		"only group A's own entity was attempted, and it failed")
+	require.Equal(t, []Entity{onlyA}, process.pendingCleanup,
+		"the orphaned entity must be remembered, not dropped, when the delete fails")
+
+	onDisk, err := LoadState(stateFile)
+	require.NoError(t, err)
+	require.Len(t, onDisk.Groups, 1, "group A is already gone from the persisted group list")
+	require.Equal(t, []Entity{onlyA}, onDisk.PendingCleanup,
+		"pendingCleanup on disk is the only remaining record that group A's entity still needs cleanup")
+
+	// Simulate a restart: a fresh process loads the same state file.
+	restarted := NewFetchAndReplicateStateProcess(cm, stateFile, dir, "", &log)
+	require.Equal(t, []Entity{onlyA}, restarted.pendingCleanup,
+		"a restart must recover the pending cleanup, not just the group list")
+
+	succeeding := &multiGroupRecordingStore{}
+	restarted.SetStores(succeeding, &degradedStubStore{})
+	restarted.fetchRootState = process.fetchRootState
+	restarted.fetchGroupState = process.fetchGroupState
+
+	_ = restarted.Execute(context.Background()) //nolint:errcheck // same irrelevant config fetcher error as above
+
+	require.Equal(t, []store.Artifact{onlyA}, succeeding.allDeleted(),
+		"the retried cleanup must delete the entity once the store is reachable again")
+	require.Empty(t, restarted.pendingCleanup, "cleared once the delete succeeds")
+}
+
+// TestRemovedGroupCleanupRemovesDirectDeliveryTarball guards the direct
+// delivery side of the same #677 cleanup path: an orphaned entity's tarball
+// must be removed from disk too, not just from the shared store.
+func TestRemovedGroupCleanupRemovesDirectDeliveryTarball(t *testing.T) {
+	shared := alpineEntity()
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "state.json")
+	require.NoError(t, SaveState(stateFile, []StateMap{
+		{url: "http://source.example.com/group-a", Entities: []Entity{shared}},
+	}, "", nil))
+
+	imageDir := t.TempDir()
+	tarball := filepath.Join(imageDir, tarballFilename(shared))
+	require.NoError(t, os.WriteFile(tarball, []byte("fake tar"), 0o644))
+
+	cm := degradedTestManager(t, false, "")
+	log := zerolog.Nop()
+	replicator := &multiGroupRecordingStore{}
+	process := NewFetchAndReplicateStateProcess(cm, stateFile, dir, "", &log)
+	process.SetStores(replicator, &degradedStubStore{})
+	// setupReplication rebuilds directDeliverer from config on every Execute
+	// call, so it must be enabled through cm, not assigned directly.
+	process.cm.With(config.SetDirectDelivery(config.DirectDeliveryConfig{Enabled: true, ImageDir: imageDir}))
+	process.fetchRootState = func(context.Context, string, string, string, bool, *zerolog.Logger) (*SatelliteState, error) {
+		// Group A is gone: no groups left at all.
+		return &SatelliteState{States: nil}, nil
+	}
+
+	_ = process.Execute(context.Background()) //nolint:errcheck // same irrelevant config fetcher error as above
+
+	require.Equal(t, []store.Artifact{shared}, replicator.allDeleted(),
+		"the orphaned entity must be deleted from the shared store too")
+	_, err := os.Stat(tarball)
+	require.True(t, os.IsNotExist(err), "the orphaned entity's tarball must be removed, not just its store entry")
 }

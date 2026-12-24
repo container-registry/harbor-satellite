@@ -18,9 +18,13 @@ import (
 )
 
 type FetchAndReplicateStateProcess struct {
-	name                string
-	isRunning           bool
-	stateMap            []StateMap
+	name      string
+	isRunning bool
+	stateMap  []StateMap
+	// pendingCleanup lists entities left behind by a removed group that
+	// could not be deleted yet, either because another group still listed
+	// them or because the delete itself failed. Guarded by mu, like stateMap.
+	pendingCleanup      []Entity
 	currentConfigDigest string
 	cm                  *config.ConfigManager
 	mu                  sync.Mutex
@@ -103,6 +107,7 @@ func (f *FetchAndReplicateStateProcess) applyPersistedState(persisted *Persisted
 			Entities: g.Entities,
 		})
 	}
+	f.pendingCleanup = append([]Entity(nil), persisted.PendingCleanup...)
 }
 
 // applyBootstrapState keeps the wish list out of the applied entity list and
@@ -188,7 +193,7 @@ func (f *FetchAndReplicateStateProcess) Execute(ctx context.Context) error {
 
 	// Persist state if groups were added, removed, or swapped
 	if f.stateFilePath != "" && changed {
-		if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest); err != nil {
+		if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest, f.pendingCleanup); err != nil {
 			log.Warn().Err(err).Msg("Failed to persist state after group changes")
 		}
 	}
@@ -212,10 +217,32 @@ func (f *FetchAndReplicateStateProcess) Execute(ctx context.Context) error {
 	// consistent snapshot of what every group currently lists.
 	wanted := f.wantedEntityKeys(plans)
 
-	if orphaned := safeToDelete(removedGroupEntities, wanted); len(orphaned) > 0 {
+	// Entities a removed group left behind, plus any carried over from a
+	// cycle where deleting them failed. Tracked in pendingCleanup, not just
+	// derived from stateMap, so a crash or restart before the delete
+	// succeeds still retries it: the group that listed them is already gone
+	// from stateMap by the time this runs.
+	orphaned := safeToDelete(append(append([]Entity(nil), f.pendingCleanup...), removedGroupEntities...), wanted)
+	if len(orphaned) > 0 {
 		if err := replicator.Delete(ctx, orphaned); err != nil {
-			log.Warn().Err(err).Msg("Failed to delete entities left behind by a removed group")
+			log.Warn().Err(err).Msg("Failed to delete entities left behind by a removed group; will retry next cycle")
+			f.mu.Lock()
+			f.pendingCleanup = orphaned
+			f.mu.Unlock()
+		} else {
+			if f.directDeliverer != nil {
+				if err := f.directDeliverer.Delete(ctx, orphaned); err != nil {
+					log.Warn().Err(err).Msg("Direct delivery: failed to remove entities left behind by a removed group")
+				}
+			}
+			f.mu.Lock()
+			f.pendingCleanup = nil
+			f.mu.Unlock()
 		}
+	} else {
+		f.mu.Lock()
+		f.pendingCleanup = nil
+		f.mu.Unlock()
 	}
 
 	// Phase 2: apply each group's plan now that it is known which of its
@@ -289,9 +316,12 @@ func (f *FetchAndReplicateStateProcess) updateStateMap(states []string) (bool, [
 }
 
 // changeKey identifies an entity for diffing and for the cross-group
-// "is anyone still listing this" check, independent of its digest.
+// "is anyone still listing this" check, independent of its digest. Repository
+// is part of the identity: two different repositories can share a Name and
+// Tag, and conflating them would let one group's entity protect an unrelated
+// entity another group actually dropped, or vice versa.
 func changeKey(e Entity) string {
-	return e.Name + "|" + e.Tag
+	return e.Repository + "|" + e.Name + "|" + e.Tag
 }
 
 func (f *FetchAndReplicateStateProcess) GetChanges(newState StateReader, log *zerolog.Logger, oldEntites []Entity) ([]Entity, []Entity, StateReader) {
@@ -688,7 +718,7 @@ func (f *FetchAndReplicateStateProcess) reconcileRemoteConfig(
 		f.mu.Lock()
 		f.currentConfigDigest = configDigest
 		if f.stateFilePath != "" {
-			if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest); err != nil {
+			if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest, f.pendingCleanup); err != nil {
 				configFetcherLog.Warn().Err(err).Msg("Failed to persist state to disk")
 			}
 		}
@@ -887,7 +917,7 @@ func (f *FetchAndReplicateStateProcess) applyGroupPlan(
 	f.stateMap[plan.Index].Entities = FetchEntitiesFromState(pending.NewState)
 	f.stateMap[plan.Index].desired = nil
 	if f.stateFilePath != "" {
-		if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest); err != nil {
+		if err := SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest, f.pendingCleanup); err != nil {
 			stateFetcherLog.Warn().Err(err).Msg("Failed to persist state to disk")
 		}
 	}
@@ -1098,7 +1128,7 @@ func (f *FetchAndReplicateStateProcess) PersistState() error {
 	if f.stateFilePath == "" {
 		return nil
 	}
-	return SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest)
+	return SaveState(f.stateFilePath, f.stateMap, f.currentConfigDigest, f.pendingCleanup)
 }
 
 func (f *FetchAndReplicateStateProcess) RemoveNullTagArtifacts(state StateReader) StateReader {

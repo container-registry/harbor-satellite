@@ -18,13 +18,20 @@ type PersistedGroupState struct {
 type PersistedState struct {
 	ConfigDigest string                `json:"config_digest,omitempty"`
 	Groups       []PersistedGroupState `json:"groups"`
+	// PendingCleanup lists entities a removed group left behind that were
+	// still wanted by another group, or whose delete from the shared store
+	// failed, the last time cleanup ran. Kept outside Groups so a restart
+	// before cleanup succeeds still retries it: the group that listed them
+	// is gone from Groups by the same cycle that populates this.
+	PendingCleanup []Entity `json:"pending_cleanup,omitempty"`
 }
 
-// SaveState writes the current stateMap and configDigest to disk.
-func SaveState(path string, stateMap []StateMap, configDigest string) error {
+// SaveState writes the current stateMap, configDigest and pendingCleanup to disk.
+func SaveState(path string, stateMap []StateMap, configDigest string, pendingCleanup []Entity) error {
 	persisted := PersistedState{
-		ConfigDigest: configDigest,
-		Groups:       make([]PersistedGroupState, 0, len(stateMap)),
+		ConfigDigest:   configDigest,
+		Groups:         make([]PersistedGroupState, 0, len(stateMap)),
+		PendingCleanup: pendingCleanup,
 	}
 	for _, sm := range stateMap {
 		persisted.Groups = append(persisted.Groups, PersistedGroupState{
