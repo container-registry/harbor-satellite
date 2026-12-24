@@ -64,8 +64,14 @@ func TestSaveAndLoadRoundTrip(t *testing.T) {
 		}
 	}
 
-	if len(loaded.PendingCleanup) != 1 || loaded.PendingCleanup[0].Name != "old" {
-		t.Errorf("PendingCleanup = %+v, want %+v", loaded.PendingCleanup, pendingCleanup)
+	if len(loaded.PendingCleanup) != len(pendingCleanup) {
+		t.Fatalf("PendingCleanup count = %d, want %d", len(loaded.PendingCleanup), len(pendingCleanup))
+	}
+	for i, e := range loaded.PendingCleanup {
+		want := pendingCleanup[i]
+		if e.Name != want.Name || e.Repository != want.Repository || e.Tag != want.Tag || e.Digest != want.Digest {
+			t.Errorf("PendingCleanup[%d] = %+v, want %+v", i, e, want)
+		}
 	}
 }
 
