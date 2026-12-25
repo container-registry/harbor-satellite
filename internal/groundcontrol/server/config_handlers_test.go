@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/container-registry/harbor-satellite/internal/shared/env"
 	"github.com/gorilla/mux"
 	"github.com/stretchr/testify/require"
 )
@@ -225,6 +227,109 @@ func TestConfigMergePatchPreservesExplicitNull(t *testing.T) {
 			require.JSONEq(t, tt.input, string(encoded))
 		})
 	}
+}
+
+type captureConfigArg struct {
+	got *[]byte
+}
+
+func (a captureConfigArg) Match(v driver.Value) bool {
+	switch b := v.(type) {
+	case []byte:
+		*a.got = append([]byte(nil), b...)
+	case string:
+		*a.got = []byte(b)
+	default:
+		return false
+	}
+	return true
+}
+
+func TestUpdateConfigHandler_RejectsInvalidPatchShape(t *testing.T) {
+	server, _ := newMockServer(t)
+
+	req := httptest.NewRequest(http.MethodPatch, "/api/configs/test-config", bytes.NewReader([]byte(`{"app_config":"not-an-object"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+
+	server.UpdateConfig(rr, req, "test-config")
+
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+}
+
+func TestUpdateConfigHandler_PreservesFalseValues(t *testing.T) {
+	harborServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer harborServer.Close()
+
+	prevURL, prevUser, prevPass := env.GC.Harbor.URL, env.GC.Harbor.Username, env.GC.Harbor.Password
+	env.GC.Harbor.URL = harborServer.URL
+	env.GC.Harbor.Username = "admin"
+	env.GC.Harbor.Password = "password"
+	t.Cleanup(func() {
+		env.GC.Harbor.URL = prevURL
+		env.GC.Harbor.Username = prevUser
+		env.GC.Harbor.Password = prevPass
+	})
+
+	server, mock := newMockServer(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	existingConfig := `{"app_config":{"bring_own_registry":true,"use_unsecure":true,"encrypt_config":true,"log_level":"info","tls":{"skip_verify":true},"metrics":{"collect_cpu":true},"direct_delivery":{"enabled":true,"image_dir":"/var/lib/rancher/k3s/agent/images"},"registry_fallback":{"enabled":true,"registries":["docker.io"]},"peer_distribution":{"enabled":true,"timeout":"30s"}}}`
+
+	mock.ExpectBegin()
+	mock.ExpectQuery("SELECT .+ FROM configs WHERE config_name").
+		WithArgs("test-config").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "config_name", "registry_url", "config", "created_at", "updated_at"}).
+			AddRow(1, "test-config", "http://harbor:8080", json.RawMessage(existingConfig), now, now))
+
+	var updatedConfig []byte
+	mock.ExpectQuery("UPDATE configs").
+		WithArgs("test-config", harborServer.URL, captureConfigArg{got: &updatedConfig}).
+		WillReturnError(fmt.Errorf("stop after capturing config"))
+	mock.ExpectRollback()
+
+	patch := []byte(`{"app_config":{"bring_own_registry":false,"use_unsecure":false,"encrypt_config":false,"log_level":"debug","tls":{"skip_verify":false},"metrics":{"collect_cpu":false},"direct_delivery":{"enabled":false,"image_dir":"/var/lib/rancher/k3s/agent/images"},"registry_fallback":{"enabled":false,"registries":["docker.io"]},"peer_distribution":{"enabled":false,"timeout":"30s"}}}`)
+	req := httptest.NewRequest(http.MethodPatch, "/api/configs/test-config", bytes.NewReader(patch))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+
+	server.UpdateConfig(rr, req, "test-config")
+
+	require.NotEmpty(t, updatedConfig, "handler should attempt to persist the merged config")
+	var merged map[string]any
+	require.NoError(t, json.Unmarshal(updatedConfig, &merged))
+	appConfig, ok := merged["app_config"].(map[string]any)
+	require.True(t, ok, "merged config should contain app_config")
+	require.Equal(t, "debug", appConfig["log_level"])
+
+	for _, key := range []string{"bring_own_registry", "use_unsecure", "encrypt_config"} {
+		val, exists := appConfig[key]
+		require.Truef(t, exists, "%s should be present after patch", key)
+		require.Equalf(t, false, val, "%s should be false after patch", key)
+	}
+
+	tlsConfig, ok := appConfig["tls"].(map[string]any)
+	require.True(t, ok, "merged config should contain app_config.tls")
+	require.Equal(t, false, tlsConfig["skip_verify"])
+
+	metricsConfig, ok := appConfig["metrics"].(map[string]any)
+	require.True(t, ok, "merged config should contain app_config.metrics")
+	require.Equal(t, false, metricsConfig["collect_cpu"])
+
+	directDelivery, ok := appConfig["direct_delivery"].(map[string]any)
+	require.True(t, ok, "merged config should contain app_config.direct_delivery")
+	require.Equal(t, false, directDelivery["enabled"])
+
+	registryFallback, ok := appConfig["registry_fallback"].(map[string]any)
+	require.True(t, ok, "merged config should contain app_config.registry_fallback")
+	require.Equal(t, false, registryFallback["enabled"])
+
+	peerDistribution, ok := appConfig["peer_distribution"].(map[string]any)
+	require.True(t, ok, "merged config should contain app_config.peer_distribution")
+	require.Equal(t, false, peerDistribution["enabled"])
+
+	require.NoError(t, mock.ExpectationsWereMet())
 }
 
 func TestUpdateConfigHandler_RollbackFailureDoesNotCorruptResponse(t *testing.T) {
