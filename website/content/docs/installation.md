@@ -388,6 +388,7 @@ Files written:
 Notes:
 
 - CRI config changes require root (satellite modifies system config files). Each file is backed up before it is changed
+- containerd 1.x and 2.x are both supported. If `config.toml` already sets `registry.mirrors` or `registry.configs.*.tls`, satellite reports an error and leaves the file unchanged, because containerd refuses `config_path` next to those settings
 - Docker requires a service restart after config changes
 - Multiple `--mirrors` flags can be combined
 - `--fallback-only` applies the CRI configs and exits without starting the satellite
