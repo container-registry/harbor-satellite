@@ -50,6 +50,9 @@ func (s *Satellite) Run(ctx context.Context) error {
 
 	fetchAndReplicateStateProcess := state.NewFetchAndReplicateStateProcess(s.cm, s.stateFilePath, s.storeRoot, s.desiredStateFile, log)
 	fetchAndReplicateStateProcess.SetStores(s.localStore, s.remoteStore)
+	fetchAndReplicateStateProcess.SetCredentialRefresh(func() {
+		s.eventscheduler.SendEvent(events.RefreshCredentials)
+	})
 	s.stateProcess = fetchAndReplicateStateProcess
 
 	// Create ZTR scheduler if not already done
@@ -87,6 +90,12 @@ func (s *Satellite) Run(ctx context.Context) error {
 		ztrScheduler.Start(ctx)
 	}
 
+	// Registered before replication starts, which can send refresh_credentials
+	log.Info().Msg("registering events")
+	if err := s.registerEvents(context.Background(), s.cm); err != nil {
+		return err
+	}
+
 	// Create state replication scheduler
 	stateScheduler, err := scheduler.NewSchedulerWithInterval(
 		s.cm.GetStateReplicationInterval(),
@@ -116,13 +125,6 @@ func (s *Satellite) Run(ctx context.Context) error {
 	}
 	s.schedulers = append(s.schedulers, statusScheduler)
 	statusScheduler.Start(ctx)
-
-	// Registering events
-	log.Info().Msg("registering events")
-	err = s.registerEvents(context.Background(), s.cm)
-	if err != nil {
-		return err
-	}
 
 	// Run completes after starting the schedulers. The caller handles context
 	// cancellation and drains them during graceful shutdown.

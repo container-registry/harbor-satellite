@@ -32,6 +32,7 @@ type FetchAndReplicateStateProcess struct {
 	remoteStore         store.Store
 	fetchRootState      func(ctx context.Context, satelliteStateURL, srcUsername, srcPassword string, useUnsecure bool, log *zerolog.Logger) (*SatelliteState, error)
 	fetchGroupState     func(ctx context.Context, groupURL, srcUsername, srcPassword string, useUnsecure bool, log *zerolog.Logger) (*StateReader, error)
+	credentialRefresh   credentialRefresh
 }
 
 // SetStores shares the proxy's local destination and Harbor source with state replication.
@@ -167,6 +168,7 @@ func (f *FetchAndReplicateStateProcess) Execute(ctx context.Context) error {
 	log.Info().Msg(reason)
 
 	satelliteState, err := f.fetchSatelliteRootStateTimed(ctx, satelliteStateURL, srcUsername, srcPassword, useUnsecure, &log)
+	f.credentialRefresh.observe(err, time.Now(), &log)
 	if err != nil {
 		if f.canDegrade() {
 			log.Warn().Err(err).Msg("degraded replication from last-known state")
