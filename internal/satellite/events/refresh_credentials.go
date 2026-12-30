@@ -16,6 +16,8 @@ import (
 	"github.com/rs/zerolog"
 )
 
+const RefreshCredentials = "refresh_credentials"
+
 type RefreshCredentialProcess struct {
 	name         string
 	isRunning    bool
@@ -33,7 +35,7 @@ type RefreshEndpointResponse struct {
 
 func NewRefreshCredentialsEvent(cm *config.ConfigManager, log *zerolog.Logger) (*scheduler.Scheduler, error) {
 	proc := &RefreshCredentialProcess{
-		name:       "refresh_credentials",
+		name:       RefreshCredentials,
 		isRunning:  false,
 		isComplete: false,
 		cm:         cm,

@@ -232,7 +232,7 @@ Robot account credentials (used to pull images from Harbor) are:
 - Created automatically by Ground Control, valid for `ROBOT_DURATION_DAYS` (default 30)
 - Delivered over the mTLS connection
 - Stored in the satellite's `config.json`, encrypted with the device fingerprint only when `encrypt_config` is enabled
-- Given a new secret each time the satellite runs ZTR, and refreshed when Ground Control signals `refresh_credentials` in a heartbeat response
+- Given a new secret each time the satellite runs ZTR, and refreshed when Ground Control signals `refresh_credentials` in a heartbeat response or when Harbor rejects the current secret
 
 With encryption enabled, if the satellite's hardware changes (different machine), the encrypted config becomes unreadable and the satellite re-does ZTR with its new SVID.
 
